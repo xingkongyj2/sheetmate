@@ -6,7 +6,8 @@ import { customerApi, fileApi } from '@/api'
 import { errorText } from '@/api/http'
 import type { FileInfo } from '@/api/types'
 import CustomerEmptyIllustration from '@/components/brand/CustomerEmptyIllustration.vue'
-import { isDeliveredOutput } from '@/composables/deliveryFiles'
+import OutputFolderCard, { type OutputFolderFile } from '@/components/common/OutputFolderCard.vue'
+import { groupOutputFiles, isDeliveredOutput } from '@/composables/deliveryFiles'
 import { useConfirm } from '@/composables/useConfirm'
 import { usePrivacyStatus } from '@/composables/usePrivacyStatus'
 import { useToast } from '@/composables/useToast'
@@ -21,10 +22,16 @@ const props = defineProps<{
   refresh: () => Promise<void>
 }>()
 const emit = defineEmits<{ preview: [file: FileInfo] }>()
-// 只展示最终的输出文件，各环节的过程文件不在这里列出
+// 只展示已确认的最终输出文件，未核验候选、过程文件和已被替换的旧结果不在这里列出
 const results = computed(() => props.outputs.filter(isDeliveredOutput))
-// 每个表格文件有没有做过脱敏识别（上传后会在后台自动识别；刚上传的文件会自己更新状态）
-const privacy = usePrivacyStatus(() => [...props.files, ...results.value].map((file) => file.file_id))
+// 输出文件 > 3 个时自动汇聚为可打开的文件夹，不平铺刷屏
+const outputEntries = computed(() => groupOutputFiles(results.value))
+const resultById = computed(() => new Map(results.value.map((file) => [file.file_id, file])))
+// 只对输入文件和直接展示的少量输出文件预先查脱敏状态；文件夹内的文件在打开时按需懒加载
+const privacy = usePrivacyStatus(() => [
+  ...props.files.map((file) => file.file_id),
+  ...outputEntries.value.flatMap((entry) => (entry.kind === 'file' ? [entry.file.file_id] : [])),
+])
 const toast = useToast()
 const { confirmDelete } = useConfirm()
 const uploading = ref(false)
@@ -39,6 +46,30 @@ async function downloadAllOutputs() {
   } finally {
     downloadingZip.value = false
   }
+}
+function previewFolderFile(file: OutputFolderFile) {
+  const full = resultById.value.get(file.file_id)
+  if (full) emit('preview', full)
+}
+async function removeFolderFile(file: OutputFolderFile) {
+  const full = resultById.value.get(file.file_id)
+  if (full) await remove(full)
+}
+async function removeFolder(name: string, files: OutputFolderFile[]) {
+  if (!files.length) return
+  const customerId = props.customerId
+  const recipeId = props.recipeId
+  const refresh = props.refresh
+  await confirmDelete({
+    title: recipeId ? '从这个流程移除整个文件夹？' : '从客户资料移除整个输出文件夹？',
+    target: `${name}（共 ${files.length} 个文件）`,
+    description: '文件夹内的输出文件会一并移除；历史运行和其他流程中使用的文件会保留。',
+    confirmText: `移除全部 ${files.length} 个文件`,
+    action: async () => {
+      await fileApi.batchRemove(files.map((file) => file.file_id), { customerId, recipeId })
+      await refresh()
+    },
+  })
 }
 const uploadMenuOpen = ref(false)
 const uploadInput = ref<HTMLInputElement | null>(null)
@@ -189,17 +220,35 @@ async function remove(file: FileInfo) {
           type="button"
           class="btn-line ml-auto h-7 gap-1.5 px-2.5 py-0 text-xs"
           :disabled="downloadingZip"
+          title="将全部输出文件还原真实内容并压缩为 .zip 下载"
           @click="downloadAllOutputs"
         >
           <LoaderCircle v-if="downloadingZip" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />
           {{ downloadingZip ? '打包中…' : '打包下载全部 (.zip)' }}
         </button>
       </div>
-      <WorkflowFileRow
-        v-for="file in results" :key="file.file_id" :file="file" :privacy="privacy[file.file_id]"
-        :badge="file.delivery_status === 'candidate' ? '待核验文件' : undefined" :rename-file="recipeId ? rename : undefined"
-        @preview="emit('preview', $event)" @remove="remove"
-      />
+      <template v-for="entry in outputEntries" :key="entry.key">
+        <OutputFolderCard
+          v-if="entry.kind === 'folder'"
+          :name="entry.name"
+          :files="entry.files"
+          :created-at="entry.createdAt"
+          variant="row"
+          removable
+          show-privacy
+          @preview="previewFolderFile"
+          @remove-file="removeFolderFile"
+          @remove-folder="(files) => removeFolder(entry.name, files)"
+        />
+        <WorkflowFileRow
+          v-else
+          :file="entry.file"
+          :privacy="privacy[entry.file.file_id]"
+          :rename-file="recipeId ? rename : undefined"
+          @preview="emit('preview', $event)"
+          @remove="remove"
+        />
+      </template>
       <div v-if="!results.length" class="flex flex-col items-center py-6 text-center">
         <CustomerEmptyIllustration kind="outputs" size="sm" />
         <p class="mt-2 text-sm text-faint">还没有输出文件</p>

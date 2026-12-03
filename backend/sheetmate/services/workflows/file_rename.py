@@ -94,8 +94,9 @@ def rename_files(db: Session, user: User, renames: list[dict[str, Any]], *, acce
         if not accessible(record):
             raise Forbidden(f"文件「{record.filename}」不属于当前客户或会话。")
         if record.kind == "output":
-            raise ServiceError(f"文件「{record.filename}」是流程输出，名字由脚本里的声明决定，不能只改文件记录。"
-                               "请用 edit_recipe_nodes 的 rename_output_file 改流程里声明的输出文件名（会同步脚本等所有引用，不需要重跑）；"
+            raise ServiceError(f"文件「{record.filename}」是输出结果，不支持用 rename_files 改名。"
+                               "如果你正在重新生成或修正结果，无需给旧版加「旧版_」前缀或手工处理重名序号——系统会在重试及最终交付确认时自动清理中间候选、替换旧结果并恢复标准文件名；"
+                               "若要修改已保存流程里声明的固定输出文件名，请用 edit_recipe_nodes 的 rename_output_file；"
                                "这批改名里的其他输入文件可以另外用 rename_files。")
         if record.kind not in _KINDS:
             raise ServiceError(f"文件「{record.filename}」的类型不支持改名。")

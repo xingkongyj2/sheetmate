@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 详情面板「脱敏」：当前会话的脱敏情况（只读）。哪些文件、哪些列、怎么处理、每次发送前检查的结果，都写清楚。 */
-import { ChevronRight, RefreshCw, ShieldAlert, ShieldCheck, ShieldOff } from '@lucide/vue'
+import { ChevronRight, Folder, FolderOpen, RefreshCw, Search, ShieldAlert, ShieldCheck, ShieldOff } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { conversationApi } from '@/api'
@@ -8,6 +8,7 @@ import { errorText } from '@/api/http'
 import type { ConversationDetail, PrivacyOverview } from '@/api/types'
 import MascotLoader from '@/components/brand/MascotLoader.vue'
 import type { UiMessage } from '@/composables/chatModel'
+import { OUTPUT_FOLDER_THRESHOLD } from '@/composables/deliveryFiles'
 import { cachedOverview, rememberOverview } from '@/composables/privacyOverviewCache'
 import { formatCount, protectedColumnCount } from '@/composables/privacyPresentation'
 
@@ -122,6 +123,12 @@ const fileGroups = computed(() => {
     { key: 'output', label: '输出文件', files: files.filter((file) => file.kind === 'output') },
   ].filter((group) => group.files.length)
 })
+const outputPrivacyOpen = ref(false)
+const outputPrivacyQuery = ref('')
+function filteredOutputPrivacyFiles(files: NonNullable<PrivacyOverview['files']>) {
+  const q = outputPrivacyQuery.value.trim().toLowerCase()
+  return q ? files.filter((file) => file.filename.toLowerCase().includes(q)) : files
+}
 </script>
 
 <template>
@@ -156,7 +163,34 @@ const fileGroups = computed(() => {
           </p>
           <div v-for="group in fileGroups" :key="group.key" class="min-w-0">
             <div class="label-mini mb-2 mt-1 flex items-center gap-2">{{ group.label }}<span class="font-normal tabular-nums tracking-normal">{{ group.files.length }}</span></div>
-            <PrivacyFiles :files="group.files" />
+            <div v-if="group.key === 'output' && group.files.length > OUTPUT_FOLDER_THRESHOLD" class="overflow-hidden rounded-xl border border-line bg-white">
+              <button
+                type="button"
+                class="flex w-full items-center gap-2.5 px-3 py-2.5 text-left transition hover:bg-paper/60"
+                :aria-expanded="outputPrivacyOpen"
+                @click="outputPrivacyOpen = !outputPrivacyOpen"
+              >
+                <span class="flex size-7 shrink-0 items-center justify-center rounded-lg bg-[#fff5db] text-[#b57400]">
+                  <FolderOpen v-if="outputPrivacyOpen" class="size-4" aria-hidden="true" />
+                  <Folder v-else class="size-4" aria-hidden="true" />
+                </span>
+                <span class="min-w-0 flex-1">
+                  <span class="block truncate text-[13px] font-medium text-ink">输出文件脱敏明细</span>
+                  <span class="block text-[11px] text-faint">共 {{ group.files.length }} 个文件含保护列，点击{{ outputPrivacyOpen ? '收起' : '打开' }}</span>
+                </span>
+                <ChevronRight class="size-4 shrink-0 text-faint transition-transform" :class="{ 'rotate-90 text-ink': outputPrivacyOpen }" aria-hidden="true" />
+              </button>
+              <div v-if="outputPrivacyOpen" class="space-y-2 border-t border-line bg-paper/35 p-2.5">
+                <div v-if="group.files.length > 6" class="relative">
+                  <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint" aria-hidden="true" />
+                  <input v-model="outputPrivacyQuery" type="text" class="input input-sm w-full rounded-lg pl-8 text-xs" placeholder="按文件名筛选…" aria-label="筛选输出脱敏文件" />
+                </div>
+                <div class="max-h-72 overflow-y-auto">
+                  <PrivacyFiles :files="filteredOutputPrivacyFiles(group.files)" />
+                </div>
+              </div>
+            </div>
+            <PrivacyFiles v-else :files="group.files" />
           </div>
         </template>
       </section>

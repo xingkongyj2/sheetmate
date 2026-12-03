@@ -138,9 +138,14 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
                 if cancel_event.is_set():
                     raise InterruptedError("用户已停止脚本")
                 registered_records: list[tuple[Path, str, bool, Any, Any]] = []
+                batch_label = (script.get("script_title") or description[:40] or "").strip() if len(staged_outputs) > 1 else None
                 with session_scope() as db:
                     run = db.get(Run, run_id)
                     assert run is not None
+                    if delivery_status == "candidate" and staged_outputs:
+                        reclaim = getattr(host, "reclaim_overlapping_candidates", None)
+                        if callable(reclaim):
+                            reclaim(db, [name for _, name, *_ in staged_outputs])
                     occupied = file_service.occupied_filenames(
                         db, customer_id=host.customer_id, conversation_id=host.conversation_id,
                         user_id=host.user_id, only_kind="output", run_id=run_id,
@@ -151,13 +156,16 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
                             db, path=path, filename=name, customer_id=host.customer_id,
                             conversation_id=host.conversation_id, run_id=run_id, user_id=host.user_id,
                             delivery_status=delivery_status, sheets=sheets, occupied=occupied,
-                            profile=prepared_profile,
+                            profile=prepared_profile, batch_label=batch_label,
                         )
                         report["files"].append({**file_service.file_dict(record), "script_run_id": run_id})
                         report["files"][-1]["ref"] = f"脚本_{run_id}/{output.name}"
                         registered_records.append((output, name, is_archive, sheets, record))
                     # 文件登记完成后立即提交并释放 SQLite 写锁；后续工作区载入不阻塞其他数据库读写。
                     run.output_file_id = report["files"][-1]["file_id"] if report["files"] else None
+                record_turn = getattr(host, "record_turn_candidates", None)
+                if delivery_status == "candidate" and callable(record_turn):
+                    record_turn([item["file_id"] for item in report["files"] if item.get("file_id")])
                 for output, name, is_archive, sheets, record in registered_records:
                     if is_archive or bulk_output:
                         continue

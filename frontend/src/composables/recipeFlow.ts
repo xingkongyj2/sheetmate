@@ -1,6 +1,6 @@
 import type { RecipeFlowData } from '../api/types.ts'
 import type { RecipeProgress } from './chatModel.ts'
-import { isDeliveredFile, progressDeliveryFiles } from './deliveryFiles'
+import { inferOutputFolderName, isDeliveredFile, OUTPUT_FOLDER_THRESHOLD, progressDeliveryFiles } from './deliveryFiles.ts'
 
 /** File boundaries stay separate from the tables passed between processing steps. */
 export function flowInputFiles(flow: RecipeFlowData): NonNullable<RecipeFlowData['input_files']> {
@@ -46,10 +46,10 @@ export function progressFlow(progress: RecipeProgress): RecipeFlowData {
       params: step.report?.params,
     })),
     outputs: snapshot?.outputs ?? (progress.outputs ?? []).map((output) => ({ name: output.sheet, source: '' })),
-    output_files: delivered.length > 5
+    output_files: delivered.length > OUTPUT_FOLDER_THRESHOLD
       ? [{
         ...(files?.find((item) => item.mode === 'dynamic') ?? { ref: '', source: '', sources: [] }),
-        name: `共 ${delivered.length} 个输出文件`,
+        name: inferOutputFolderName(delivered, `共 ${delivered.length} 个输出文件`),
         mode: 'dynamic' as const,
         batch_count: delivered.length,
         batch_file_ids: delivered.map((file) => file.file_id),

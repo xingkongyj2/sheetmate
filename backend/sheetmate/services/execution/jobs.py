@@ -61,6 +61,11 @@ class Job:
     _history: list[dict[str, Any]] = field(default_factory=list)
     _changed: asyncio.Condition = field(default_factory=asyncio.Condition)
 
+    @property
+    def event_seq(self) -> int:
+        """当前已发出的最新事件序号（1-based；尚未发出任何事件时为 0）。"""
+        return len(self._history)
+
     async def emit(self, event: dict[str, Any]) -> None:
         async with self._changed:
             self._history.append(event)

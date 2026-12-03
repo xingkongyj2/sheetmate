@@ -26,12 +26,17 @@ import pandas as pd
 from sheetmate.core.config.settings import settings
 from sheetmate.engine.tables.workspace import Workspace
 from sheetmate.privacy import TOKEN_RE, Stats, privacy
+from sheetmate.privacy.vault import PREFIXES, TOKEN_BODY
 from sheetmate.services.privacy import masked_copy
 
 logger = logging.getLogger(__name__)
 
 _KEEP = {"name", "revision", "probe_memory", "columns", "rows"}
 _XML_PARTS = re.compile(r"^xl/(sharedStrings\.xml|worksheets/[^/]+\.xml|comments[^/]*\.xml|drawings/[^/]+\.xml)$")
+# 文件名里常用下划线拼接字段（例如 ORG_XXXXXXXXXXXXX_账单.xlsx），所以允许下划线作为边界，仅当令牌在本地库命中时替换
+_FILENAME_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(%s)_([A-Z2-7]{%d})(?![A-Za-z0-9])" % ("|".join(PREFIXES), TOKEN_BODY)
+)
 
 
 def protecting() -> bool:
@@ -254,14 +259,41 @@ def _restore_workbook_bytes(guard: Any, data: bytes) -> bytes | None:
         return None
 
 
+def _restore_filename_with_guard(guard: Any, name: str) -> str:
+    if not name or "_" not in name or not _FILENAME_TOKEN_RE.search(name):
+        return name
+
+    def _replace(match: re.Match[str]) -> str:
+        revealed = guard.vault.reveal(match.group(0))
+        if revealed is None:
+            return match.group(0)
+        return revealed.replace("/", "_").replace("\\", "_").replace("\r", "").replace("\n", "")
+
+    return _FILENAME_TOKEN_RE.sub(_replace, name)
+
+
+def restored_filename(name: str) -> str:
+    """下载文件名里如果包含脱敏令牌，一并换回真实值（不含令牌时原样返回）。"""
+    guard = privacy.guard
+    if guard is None:
+        return name
+    return _restore_filename_with_guard(guard, name)
+
+
 def _restore_zip_archive(guard: Any, path: Path) -> bool:
     if not zipfile.is_zipfile(path):
         return False
     with zipfile.ZipFile(path) as source:
         changed: dict[str, bytes] = {}
+        renamed: dict[str, str] = {}
         for item in source.infolist():
             if item.is_dir():
                 continue
+            if "_" in item.filename and _FILENAME_TOKEN_RE.search(item.filename):
+                parts = [_restore_filename_with_guard(guard, part) for part in item.filename.split("/") if part]
+                new_name = "/".join(parts)
+                if new_name and new_name != item.filename:
+                    renamed[item.filename] = new_name
             inner_suffix = Path(item.filename).suffix.lower()
             if inner_suffix in {".csv", ".txt"}:
                 raw = source.read(item.filename)
@@ -276,22 +308,30 @@ def _restore_zip_archive(guard: Any, path: Path) -> bool:
                 restored_bytes = _restore_workbook_bytes(guard, source.read(item.filename))
                 if restored_bytes is not None:
                     changed[item.filename] = restored_bytes
-        if not changed:
+        if not changed and not renamed:
             return False
         temporary = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
         try:
             with zipfile.ZipFile(temporary, "w") as target:
                 for item in source.infolist():
                     payload = changed.get(item.filename)
-                    target.writestr(item, payload if payload is not None else source.read(item.filename),
-                                    compress_type=item.compress_type)
+                    target_name = renamed.get(item.filename)
+                    if target_name is not None:
+                        info = zipfile.ZipInfo(target_name, date_time=item.date_time)
+                        info.compress_type = item.compress_type
+                        info.external_attr = item.external_attr
+                        target.writestr(info, payload if payload is not None else source.read(item.filename),
+                                        compress_type=item.compress_type)
+                    else:
+                        target.writestr(item, payload if payload is not None else source.read(item.filename),
+                                        compress_type=item.compress_type)
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
     from sheetmate.engine.workbooks.atomic import replace_file
 
     replace_file(temporary, path)
-    privacy.log.emit("info", "还原", f"{path.name}：压缩包内 {len(changed)} 个文件的令牌已还原", file=path.name)
+    privacy.log.emit("info", "还原", f"{path.name}：压缩包内 {len(set(changed) | set(renamed))} 个文件的令牌已还原", file=path.name)
     return True
 
 
@@ -333,6 +373,8 @@ def _has_tokens(path: Path) -> bool:
                 for item in archive.infolist():
                     if item.is_dir():
                         continue
+                    if "_" in item.filename and _FILENAME_TOKEN_RE.search(item.filename):
+                        return True
                     inner_suffix = Path(item.filename).suffix.lower()
                     if inner_suffix in {".csv", ".txt"}:
                         if TOKEN_RE.search(archive.read(item.filename).decode("utf-8-sig", "ignore")):

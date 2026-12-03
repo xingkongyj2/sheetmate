@@ -24,7 +24,7 @@ from sheetmate.services.files import remote as remote_files
 from sheetmate.services.privacy import columns as privacy_columns_service
 from sheetmate.services.privacy import masked_copy
 from sheetmate.services.privacy import service as privacy_service
-from sheetmate.services.privacy.workspace import restored_download
+from sheetmate.services.privacy.workspace import restored_download, restored_filename
 from sheetmate.services.workflows import node_edit as node_edit_service
 from sheetmate.core.errors import Forbidden, NotFound, ServiceError
 
@@ -38,6 +38,13 @@ class PrivacyStatusBody(BaseModel):
 class DownloadZipBody(BaseModel):
     file_ids: list[str]
     filename: str | None = None
+
+
+class BatchDeleteBody(BaseModel):
+    file_ids: list[str]
+    customer_id: str | None = None
+    conversation_id: str | None = None
+    recipe_id: str | None = None
 
 
 class RenameFileBody(BaseModel):
@@ -92,13 +99,26 @@ async def download_zip(body: DownloadZipBody, user: User = Depends(current_user)
             entries.append((record.id, record.filename, Path(record.stored_path)))
     privacy_service.start()
     raw_name = (body.filename or "").strip() or f"批量结果_{len(entries)}个文件.zip"
-    safe_name = file_service.safe_filename(raw_name)
+    safe_name = file_service.safe_filename(restored_filename(raw_name))
     if not safe_name.lower().endswith(".zip"):
         safe_name = f"{safe_name[:116]}.zip"
     archive_path = await asyncio.to_thread(file_service.build_download_zip, entries)
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(safe_name)}", "Cache-Control": "no-store"}
     return FileResponse(archive_path, headers=headers, media_type="application/zip",
                         background=BackgroundTask(archive_path.unlink, missing_ok=True))
+
+
+@router.post("/batch-delete")
+def batch_delete_files(body: BatchDeleteBody, db: Session = Depends(get_db),
+                       user: User = Depends(current_user)) -> dict[str, Any]:
+    """批量删除多个文件（如删除整个输出文件夹）。"""
+    result = file_service.batch_remove_files(
+        db, user, body.file_ids,
+        customer_id=body.customer_id,
+        conversation_id=body.conversation_id,
+        recipe_id=body.recipe_id,
+    )
+    return {"ok": True, **result}
 
 
 def _check(db: Session, user: User, record: FileRecord) -> None:
@@ -218,7 +238,8 @@ async def download(file_id: str, user: User = Depends(current_user)) -> FileResp
         media_type = file_service.file_media_type(record)
     privacy_service.start()                                                    # 还原要用到本机的令牌库
     # 脱敏状态随时会变（开关、手动选择）：浏览器不能缓存，每次都取最新的
-    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(record.filename)}", "Cache-Control": "no-store"}
+    download_name = file_service.safe_filename(restored_filename(record.filename))
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(download_name)}", "Cache-Control": "no-store"}
     path, temporary = await asyncio.to_thread(restored_download, Path(record.stored_path), record.id)
     return FileResponse(path, headers=headers, media_type=media_type,
                         background=BackgroundTask(path.unlink, missing_ok=True) if temporary else None)

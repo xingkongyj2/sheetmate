@@ -117,10 +117,10 @@ export function inspectorFileMatches(node: FlowFileNode, flow: RecipeFlowData, f
   const directIds = candidates.filter((file) => ids.has(file.file_id))
   if (directIds.length) return directIds
   if (node.direction === 'output' && node.mode === 'dynamic') {
-    // 动态规则输出：若按文件名精确匹配为空，返回该流程实际产出的非中间输出文件供查看。
+    // 动态规则输出：若按文件名精确匹配为空，返回该流程实际产出的已交付输出文件供查看。
     const exact = candidates.filter((file) => names.has(file.filename))
     if (exact.length) return exact
-    return candidates.filter((file) => !file.intermediate && file.delivery_status !== 'intermediate' && file.delivery_status !== 'superseded')
+    return candidates.filter((file) => !file.intermediate && file.delivery_status !== 'candidate' && file.delivery_status !== 'intermediate' && file.delivery_status !== 'superseded')
   }
   return candidates.filter((file) => names.has(file.filename))
 }

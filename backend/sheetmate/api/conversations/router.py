@@ -96,7 +96,7 @@ def get_conversation(conversation_id: str, db: Session = Depends(get_db), user: 
     if conv.customer_id:
         require_customer(db, user, conv.customer_id)
     job = jobs.get(conv.id)
-    running_job = {"id": job.id, "message_id": job.message_id} if job else None
+    running_job = {"id": job.id, "message_id": job.message_id, "event_seq": job.event_seq} if job else None
     latest = execution_control.latest_execution(db, conv.id)
     pending_execution_id = job.execution_id if job else latest.id if latest and latest.status in {"running", "interrupted", "paused"} else None
     return {"ok": True, "conversation": {**conv_service.detail(db, conv), "running": job is not None,
@@ -108,7 +108,8 @@ def get_conversation(conversation_id: str, db: Session = Depends(get_db), user: 
 
 @router.get("/{conversation_id}/events")
 async def conversation_events(conversation_id: str, job_id: str, request: Request,
-                              user: User = Depends(current_user), snapshot: bool = False):
+                              user: User = Depends(current_user), snapshot: bool = False,
+                              after_id: int | None = None):
     with session_scope() as db:
         conv = conv_service.get_conversation(db, user, conversation_id)
         if conv.customer_id:
@@ -117,7 +118,8 @@ async def conversation_events(conversation_id: str, job_id: str, request: Reques
     job = jobs.get(conv_id)
     if job is None or job.id != job_id:
         raise Conflict("任务状态已更新，请重新加载对话")
-    return sse_response(job, snapshot=snapshot, last_event_id=request.headers.get("last-event-id"))
+    cursor = after_id if after_id is not None and after_id > 0 else request.headers.get("last-event-id")
+    return sse_response(job, snapshot=snapshot, last_event_id=cursor)
 
 
 @router.put("/{conversation_id}")

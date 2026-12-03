@@ -396,6 +396,7 @@ async def _run_chat_body(job: Job, user_id: int, conversation_id: str, message: 
         if delivery_finished:
             job.accepting = False
     analysis: AnalysisWorkspace | None = None
+    host: ConversationHost | None = None
     run_id = saved.get("run_id")
     llm = None
     last_checkpoint = 0.0
@@ -533,21 +534,23 @@ async def _run_chat_body(job: Job, user_id: int, conversation_id: str, message: 
         await job.emit(event)
 
     async def finalize_deliveries(answer: str) -> str:
-        """单步生成不代表最终交付；收尾后只发布明确选定的正式文件。"""
+        """单步生成不代表最终交付；收尾后只发布明确选定的正式文件，其余中间候选自动清理。"""
         nonlocal delivery_finished
         if not delivery_candidates or delivery_finished:
             return ""
+        purged_mid_turn = set(host.purged_candidate_ids) if host is not None else set()
+        active_candidates = {fid: item for fid, item in delivery_candidates.items() if fid not in purged_mid_turn}
         recorder.finish(answer)
         confirmed = False
         finals: list[str] = []
         status = "incomplete"
-        summary = "本轮尚未完成最终结果确认，生成的文件留在执行记录中，未作为正式结果交付。"
-        if recorder.result.get("status") == "completed":
+        summary = "本轮尚未完成最终结果确认，未作为正式结果交付。"
+        if recorder.result.get("status") == "completed" and active_candidates:
             await job.emit({"type": "activity", "text": "正在确认最终交付文件"})
             try:
                 effective_request = control.runtime.effective_message(message) if control and control.runtime else message
                 selection = await select_delivery(llm, request=effective_request, answer=answer,
-                                                   candidates=list(delivery_candidates.values()), events=stored)
+                                                   candidates=list(active_candidates.values()), events=stored)
                 confirmed, finals, summary = selection.confirmed, selection.file_ids, selection.summary
             except Exception as exc:
                 summary = f"最终交付核对失败：{str(exc).strip()[:200] or type(exc).__name__}"
@@ -728,6 +731,8 @@ async def _run_chat_body(job: Job, user_id: int, conversation_id: str, message: 
             return
         llm = get_llm()
         ctx, host = await asyncio.to_thread(build_context, user_id, conversation_id, llm)
+        if delivery_candidates:
+            host.turn_candidate_ids.update(delivery_candidates)
         if control:
             from sheetmate.agent.memory.short_term.runtime import AgentRuntime
             control.restore_context(ctx, llm)
@@ -1040,6 +1045,12 @@ async def _run_chat_body(job: Job, user_id: int, conversation_id: str, message: 
         reason = str(exc).strip()[:200]
         if reason:
             delivery_problem += f"核对失败原因：{reason}"
+        try:
+            with session_scope() as db:
+                stale = [db.get(FileRecord, fid) for fid in delivery_candidates]
+                file_service.purge_output_files(db, [r for r in stale if r is not None], keep_records_superseded=False)
+        except Exception as cleanup_exc:
+            record_event("chat.error", "sheetmate.services.conversations.chat._run_chat.cleanup_candidates", error_data(cleanup_exc))
         await emit({"type": "execution_stop", "status": "incomplete", "code": "delivery_unverified",
                     "summary": delivery_problem, "scope": "task", "verified": False})
         await emit({"type": "delivery_manifest", "candidate_file_ids": list(delivery_candidates),
@@ -1462,6 +1473,15 @@ def recover_interrupted_executions() -> None:
             run.error = reason
             run.validation = {**(run.validation or {}), "execution": execution}
             run.finished_at = run_service.now()
+        # 清理没有活动恢复检查点引用的孤儿待核验候选文件（如历史崩溃/异常中断遗留的中间输出）。
+        protected_candidates: set[str] = set()
+        for execution in execution_state.discover_recoverable(db, limit=1000):
+            if execution.checkpoint.get("runtime"):
+                ui = execution.checkpoint.get("ui") or {}
+                candidates_map = ui.get("delivery_candidates")
+                if isinstance(candidates_map, dict):
+                    protected_candidates.update(str(fid) for fid in candidates_map if fid)
+        file_service.cleanup_orphan_candidates(db, protected_file_ids=protected_candidates)
 
 
 async def resume_startup_executions() -> None:

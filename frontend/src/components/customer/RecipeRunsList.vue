@@ -3,7 +3,7 @@
  * 一个流程的运行记录（流程详情页「运行记录」标签）：按天分组——今天、昨天，再往前显示日期；
  * 每行展示专用小团子 IP 状态图标 + 第 N 次执行 + 执行状态 + 执行时间 + 结果查看/下载。
  */
-import { ChevronRight, Download, Eye } from '@lucide/vue'
+import { ChevronRight, Download, Eye, Folder, LoaderCircle } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { fileApi, runApi } from '@/api'
@@ -12,19 +12,35 @@ import type { RunBrief } from '@/api/types'
 import MascotLoader from '@/components/brand/MascotLoader.vue'
 import RunStatusMascot from '@/components/brand/RunStatusMascot.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
-import { primaryRunDeliveryId } from '@/composables/deliveryFiles'
+import { primaryRunDeliveryId, runDeliveryFiles } from '@/composables/deliveryFiles'
 import { useFilePreview } from '@/composables/useFilePreview'
+import { useToast } from '@/composables/useToast'
 
 import RunDetailDialog from './RunDetailDialog.vue'
 
 const props = defineProps<{ recipeId: string; recipeName: string; customerId?: string | null }>()
 const emit = defineEmits<{ changed: [] }>()
+const toast = useToast()
 const runs = ref<RunBrief[]>([])
 const loading = ref(true)
 const loadError = ref('')
 const selectedRun = ref<{ id: string; sequence: number } | null>(null)
+const zippingRunId = ref<string | null>(null)
 const openFilePreview = useFilePreview()
 let requestVersion = 0
+
+async function downloadRunZip(run: Row) {
+  if (zippingRunId.value || run.output_files.length < 2) return
+  zippingRunId.value = run.run_id
+  try {
+    const base = (props.recipeName || '运行结果').replace(/[\\/:*?"<>|]+/g, '_')
+    await fileApi.downloadZip(run.output_files.map((file) => file.id), `${base}_第${run.sequence}次_${run.output_files.length}个文件.zip`)
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    zippingRunId.value = null
+  }
+}
 
 async function load() {
   const version = ++requestVersion
@@ -57,7 +73,7 @@ function dayLabel(date: Date): string {
   return date.getFullYear() === today.getFullYear() ? md : `${date.getFullYear()}年${md}`
 }
 
-type Row = RunBrief & { sequence: number; output_file_id: string | null; time: string }
+type Row = RunBrief & { sequence: number; output_file_id: string | null; output_files: { id: string; name: string }[]; time: string }
 const groups = computed(() => {
   const result: { key: string; label: string; runs: Row[] }[] = []
   const total = runs.value.length
@@ -73,6 +89,7 @@ const groups = computed(() => {
       ...run,
       sequence: total - index,
       output_file_id: primaryRunDeliveryId(run),
+      output_files: runDeliveryFiles(run),
       time: Number.isNaN(date.getTime()) ? run.created_at.slice(11, 16) : `${pad(date.getHours())}:${pad(date.getMinutes())}`,
     })
   })
@@ -110,7 +127,27 @@ onBeforeUnmount(() => { requestVersion++ })
               <StatusPill :status="run.status" :label="run.status_label" tag />
               <span v-if="run.recipe_version" class="tag">v{{ run.recipe_version }}</span>
             </div>
-            <span v-if="run.output_file_id" class="relative z-[1] flex shrink-0 items-center gap-0.5">
+            <span v-if="run.output_files.length > 1" class="relative z-[1] flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                class="inline-flex h-7 items-center gap-1 rounded-lg bg-[#fff5db] px-2 text-xs font-medium tabular-nums text-[#9a6000] transition hover:bg-[#ffebc0]"
+                :title="`打开第 ${run.sequence} 次执行的输出文件夹（${run.output_files.length} 个文件）`"
+                @click="selectedRun = { id: run.run_id, sequence: run.sequence }"
+              >
+                <Folder class="size-3.5" aria-hidden="true" />{{ run.output_files.length }} 个文件
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                :disabled="zippingRunId === run.run_id"
+                :title="`打包下载全部 ${run.output_files.length} 个结果文件 (.zip)`"
+                :aria-label="`打包下载第 ${run.sequence} 次执行的全部 ${run.output_files.length} 个结果文件`"
+                @click="downloadRunZip(run)"
+              >
+                <LoaderCircle v-if="zippingRunId === run.run_id" class="size-4 animate-spin" /><Download v-else class="size-4" />
+              </button>
+            </span>
+            <span v-else-if="run.output_file_id" class="relative z-[1] flex shrink-0 items-center gap-0.5">
               <button type="button" class="icon-btn" title="查看结果" aria-label="查看结果" @click="openFilePreview(run.output_file_id)"><Eye class="size-4" /></button>
               <a :href="fileApi.downloadUrl(run.output_file_id)" class="icon-btn" title="下载结果" aria-label="下载结果"><Download class="size-4" /></a>
             </span>

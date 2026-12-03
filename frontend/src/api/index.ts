@@ -3,7 +3,7 @@
  */
 import { http } from './http'
 import { parseLLMConfig } from './llmConfig'
-import { getStream, postStream } from './sse'
+import { getStream, postStream, type StreamOptions } from './sse'
 import type {
   AgentEvent,
   ConversationBrief,
@@ -180,15 +180,28 @@ export const conversationApi = {
   steer: async (id: string, message: string) =>
     (await http.post<{ message_id: number; status: 'queued'; job_id: string; execution_id?: string }>(`/conversations/${id}/steer`, { message })).data,
   withdrawSteer: async (id: string, messageId: number) => http.delete(`/conversations/${id}/steer/${messageId}`),
-  resume: (id: string, onEvent: (e: AgentEvent) => void) => postStream(`/conversations/${id}/resume`, {}, onEvent),
+  resume: (id: string, onEvent: (e: AgentEvent) => void, options?: StreamOptions) =>
+    postStream(`/conversations/${id}/resume`, {}, onEvent, options),
   /** thinking=true 是思考模式：后端先规划、再逐步执行并核对，中途不需要用户确认计划 */
-  chat: (id: string, body: { message: string; attachments?: string[]; thinking?: boolean; recipe_edit?: RecipeEditRequest }, onEvent: (e: AgentEvent) => void) =>
-    postStream(`/conversations/${id}/chat`, body, onEvent),
-  events: (id: string, jobId: string, onEvent: (e: AgentEvent) => void, lastEventId?: string | null) =>
+  chat: (
+    id: string,
+    body: { message: string; attachments?: string[]; thinking?: boolean; recipe_edit?: RecipeEditRequest },
+    onEvent: (e: AgentEvent) => void,
+    options?: StreamOptions,
+  ) =>
+    postStream(`/conversations/${id}/chat`, body, onEvent, options),
+  events: (
+    id: string,
+    jobId: string,
+    onEvent: (e: AgentEvent) => void,
+    lastEventId?: string | null,
+    options?: StreamOptions,
+  ) =>
     getStream(
-      `/conversations/${id}/events?job_id=${encodeURIComponent(jobId)}${lastEventId ? '' : '&snapshot=true'}`,
+      `/conversations/${id}/events?job_id=${encodeURIComponent(jobId)}${lastEventId ? `&after_id=${encodeURIComponent(lastEventId)}` : '&snapshot=true'}`,
       onEvent,
       lastEventId ?? undefined,
+      options,
     ),
 }
 
@@ -254,6 +267,14 @@ export const fileApi = {
   },
   remove: async (id: string, customerId?: string, recipeId?: string, conversationId?: string) =>
     http.delete(`/files/${id}`, { params: { customer_id: customerId, recipe_id: recipeId, conversation_id: conversationId } }),
+  /** 批量删除多个文件（如删除整个输出文件夹）。 */
+  batchRemove: async (fileIds: string[], scope: { customerId?: string; recipeId?: string; conversationId?: string } = {}) =>
+    (await http.post<{ removed: number; deleted: number }>('/files/batch-delete', {
+      file_ids: fileIds,
+      customer_id: scope.customerId,
+      recipe_id: scope.recipeId,
+      conversation_id: scope.conversationId,
+    })).data,
   downloadUrl: (id: string) => `/api/files/${id}/download?t=${Date.now()}`,
   /** 批量打包下载多个文件（后端自动还原脱敏令牌并流式返回 .zip）。 */
   downloadZip: async (fileIds: string[], filename?: string) => {

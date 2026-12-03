@@ -503,6 +503,8 @@ function restoreStreamSnapshot(msg: UiMessage, events: AgentEvent[]): void {
     activity: restored.activity,
     checklist: restored.checklist,
     audit: restored.audit,
+    privacy: restored.privacy,
+    privacyRunning: restored.privacyRunning,
     error: restored.error,
     pendingCompletionDraft: restored.pendingCompletionDraft,
     replayRevision: (msg.replayRevision ?? 0) + 1,

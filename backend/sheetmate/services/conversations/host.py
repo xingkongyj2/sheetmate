@@ -63,6 +63,30 @@ class ConversationHost:
         self.analysis: AnalysisWorkspace | None = None
         self.files: FileCopies | None = None
         self.defer_delivery = False
+        self.turn_candidate_ids: set[str] = set()
+        self.purged_candidate_ids: set[str] = set()
+
+    def record_turn_candidates(self, file_ids: list[str]) -> None:
+        if not self.defer_delivery:
+            return
+        for fid in file_ids:
+            if isinstance(fid, str) and fid:
+                self.turn_candidate_ids.add(fid)
+
+    def reclaim_overlapping_candidates(self, db: Any, incoming_names: list[str]) -> list[str]:
+        """同一轮对话重试重新生成同名输出时，在登记新批次前清理被覆盖的旧候选，避免中间文件堆积。"""
+        if not self.defer_delivery or not self.turn_candidate_ids or not incoming_names:
+            return []
+        purged = file_service.purge_superseded_turn_candidates(
+            db,
+            conversation_id=self.conversation_id,
+            candidate_ids=self.turn_candidate_ids,
+            incoming_names=incoming_names,
+        )
+        if purged:
+            self.turn_candidate_ids.difference_update(purged)
+            self.purged_candidate_ids.update(purged)
+        return purged
 
     # ------------------------------------------------------------------
     # 文件
@@ -280,9 +304,11 @@ class ConversationHost:
                                          conversation_id=self.conversation_id, request_text=f"导出 {name}")
             path = run_service.output_path(run, name)
             written = file_service.export_tables(self.ws, sheets, path)
+            self.reclaim_overlapping_candidates(db, [name])
             record = file_service.register_output(db, path=path, filename=name, customer_id=self.customer_id,
                                                   conversation_id=self.conversation_id, run_id=run.id, user_id=self.user_id,
                                                   delivery_status="candidate" if self.defer_delivery else "final")
+            self.record_turn_candidates([record.id])
             run.status = "success"
             run.output_file_id = record.id
             run.finished_at = datetime.now()
@@ -383,10 +409,12 @@ class ConversationHost:
                     parsed = file_service.read_file_sheets(path)
                 except ReadError:
                     parsed = None
+                self.reclaim_overlapping_candidates(db, [name])
                 record = file_service.register_output(db, path=path, filename=name, customer_id=self.customer_id,
                                                       conversation_id=self.conversation_id, run_id=run.id, user_id=self.user_id,
                                                       delivery_status="candidate" if self.defer_delivery else "final",
                                                       sheets=parsed)
+                self.record_turn_candidates([record.id])
                 warnings: list[str] = list(prepare_notes)
                 try:
                     tables = file_service.load_into_workspace(self.ws, record, sheets=parsed, protect=True)
@@ -774,8 +802,12 @@ class ConversationHost:
                     suffix = ("_结果" if report.get("status") in {"success", "warning"} else "_结果_未通过校验") + handle.output_path.suffix
                     artifacts.append({"path": str(handle.output_path), "name": f"{recipe.name}{suffix}"})
                 parsed: dict[str, list[Any]] = {}
+                incoming_names = [str(item.get("name") or Path(item["path"]).name) for item in artifacts if item.get("path")]
+                self.reclaim_overlapping_candidates(db, incoming_names)
                 delivered = run_service.register_delivery_files(db, run, artifacts, user_id=self.user_id,
-                    delivery_status="candidate" if self.defer_delivery else "final", sheet_cache=parsed)
+                    delivery_status="candidate" if self.defer_delivery else "final", sheet_cache=parsed,
+                    batch_label=recipe.name if len(artifacts) > 1 else None)
+                self.record_turn_candidates([item["file_id"] for item in delivered if item.get("file_id")])
                 if delivered:
                     record = db.get(FileRecord, delivered[-1]["file_id"])
                 for artifact in artifacts:

@@ -40,6 +40,7 @@ export interface FileInfo {
   preview_url?: string | null
   archive?: boolean
   entry_count?: number
+  batch_label?: string | null
   intermediate?: boolean
   delivery_status?: 'candidate' | 'final' | 'intermediate' | 'superseded'
   superseded_by_file_ids?: string[]
@@ -482,7 +483,7 @@ export interface StoredMessage {
 }
 
 export interface ConversationDetail extends ConversationBrief {
-  running_job: { id: string; message_id: number } | null
+  running_job: { id: string; message_id: number; event_seq?: number } | null
   execution?: {
     can_resume: boolean
     execution_id?: string

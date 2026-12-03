@@ -71,6 +71,42 @@ async def infer_request(llm: Any, ctx: AgentContext, message: str, history: list
                         files: list[dict[str, Any]] | None = None,
                         file_references: list[dict[str, Any]] | None = None) -> RequestIntent:
     selected_history = stage_history(history, "request_intent")
+    raw_files = [
+        file for file in (files or [])
+        if not file.get("intermediate") and file.get("delivery_status") not in {"intermediate", "superseded"}
+    ]
+    batch_groups: dict[str, list[dict[str, Any]]] = {}
+    for file in raw_files:
+        is_replaceable = (file.get("kind") == "output" and not file.get("intermediate")
+                          and file.get("delivery_status") in {None, "final"})
+        if is_replaceable and file.get("run_id"):
+            batch_groups.setdefault(str(file["run_id"]), []).append(file)
+    output_batches = [
+        {
+            "run_id": rid,
+            "count": len(items),
+            "created_at": items[0].get("created_at"),
+            "batch_label": items[0].get("batch_label"),
+            "sample_filenames": [item.get("filename") for item in items[:5]],
+        }
+        for rid, items in batch_groups.items() if len(items) > 3
+    ]
+    batched_run_ids = {batch["run_id"] for batch in output_batches}
+    listed_files = []
+    seen_batch_samples: dict[str, int] = {}
+    for file in raw_files:
+        rid = str(file["run_id"]) if file.get("run_id") else ""
+        if file.get("kind") == "output" and rid in batched_run_ids:
+            count = seen_batch_samples.get(rid, 0)
+            if count >= 3:
+                continue
+            seen_batch_samples[rid] = count + 1
+        listed_files.append({
+            **{key: file.get(key) for key in ("file_id", "filename", "kind", "run_id", "created_at", "scope_label", "tables", "media_type", "intermediate", "delivery_status")},
+            "sheets": [sheet.get("sheet") for sheet in file.get("sheets", [])],
+            "replaceable": (file.get("kind") == "output" and not file.get("intermediate")
+                            and file.get("delivery_status") in {None, "final"}),
+        })
     context = {
         "customer": ctx.customer,
         "recipe_edit": ctx.recipe_edit or None,
@@ -81,13 +117,8 @@ async def infer_request(llm: Any, ctx: AgentContext, message: str, history: list
                     "file_id": table.file_id, "filename": table.filename, "created_by": table.created_by}
                    for table in ctx.visible_tables()],
         "plan_steps": plan_steps or [],
-        "files": [{key: file.get(key) for key in ("file_id", "filename", "kind", "created_at", "scope_label", "tables", "media_type", "intermediate", "delivery_status")}
-                  | {
-                      "sheets": [sheet.get("sheet") for sheet in file.get("sheets", [])],
-                      "replaceable": (file.get("kind") == "output" and not file.get("intermediate")
-                                      and file.get("delivery_status") in {None, "final"}),
-                  }
-                  for file in files or []],
+        "files": listed_files,
+        **({"output_batches": output_batches} if output_batches else {}),
         "file_references": file_references or [],
         "message": message,
     }
@@ -113,17 +144,28 @@ async def infer_request(llm: Any, ctx: AgentContext, message: str, history: list
     if action != "process":
         raise LLMError("暂时无法确定这次需求的处理方式，本次尚未处理文件，请重试。")
     replacements = result.get("replace_file_ids", [])
+    replace_runs = result.get("replace_run_ids", [])
     available = {file["file_id"]: file for file in files or []}
     if (not isinstance(replacements, list) or any(not isinstance(file_id, str) or file_id not in available
             or available[file_id].get("kind") != "output"
             for file_id in replacements)):
         raise LLMError("无法确认要更新的已有结果，本次尚未处理文件。只能更新当前可访问的已交付结果，上传原件保持不变。")
+    if not isinstance(replace_runs, list) or any(not isinstance(rid, str) or not rid.strip() for rid in replace_runs):
+        raise LLMError("无法确认要更新的已有结果批次，本次尚未处理文件。")
+    expanded_from_runs = [
+        item["file_id"]
+        for rid in dict.fromkeys(replace_runs)
+        for item in batch_groups.get(rid, [])
+    ]
     # 未确认的候选文件（candidate）或过程文件（intermediate）不属于已交付结果，忽略替换目标而不中断续跑。
-    confirmed_replacements = tuple(dict.fromkeys(
-        file_id for file_id in replacements
-        if not available[file_id].get("intermediate")
-        and available[file_id].get("delivery_status") in {None, "final"}
-    ))
+    confirmed_replacements = tuple(dict.fromkeys([
+        *(
+            file_id for file_id in replacements
+            if not available[file_id].get("intermediate")
+            and available[file_id].get("delivery_status") in {None, "final"}
+        ),
+        *expanded_from_runs,
+    ]))
     return RequestIntent(mode, replace_file_ids=confirmed_replacements,
                          save_recipe=result.get("save_recipe") is True,
                          task_relation=result.get("task_relation", "continue"), **hints)

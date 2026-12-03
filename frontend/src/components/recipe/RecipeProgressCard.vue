@@ -11,9 +11,10 @@ import { errorText } from '@/api/http'
 import type { FileInfo } from '@/api/types'
 import RecipeIcon from '@/components/brand/RecipeIcon.vue'
 import Mascot from '@/components/brand/Mascot.vue'
+import OutputFolderCard from '@/components/common/OutputFolderCard.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import type { RecipeProgress } from '@/composables/chatModel'
-import { progressDeliveryFiles } from '@/composables/deliveryFiles'
+import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD, progressDeliveryFiles } from '@/composables/deliveryFiles'
 import { recipeFailure } from '@/composables/messagePresentation'
 import { progressFlow } from '@/composables/recipeFlow'
 import { isWorkflowArtifact } from '@/composables/recipeDeliveries'
@@ -28,7 +29,24 @@ const props = defineProps<{ progress: RecipeProgress; customerId?: string | null
 const emit = defineEmits<{ previewFile: [file: FileInfo]; refresh: [] }>()
 const toast = useToast()
 const openingFile = ref<string | null>(null)
+const downloadingZip = ref(false)
 const resultFiles = computed(() => progressDeliveryFiles(props.progress))
+const resultFolderName = computed(() =>
+  inferOutputFolderName(resultFiles.value, props.progress.saved?.name || props.progress.recipeName || '流程输出结果'),
+)
+
+async function downloadAllResultZip() {
+  if (downloadingZip.value || resultFiles.value.length < 2) return
+  downloadingZip.value = true
+  try {
+    const base = (props.progress.saved?.name || props.progress.recipeName || '流程结果').replace(/[\\/:*?"<>|]+/g, '_')
+    await fileApi.downloadZip(resultFiles.value.map((file) => file.file_id), `${base}_${resultFiles.value.length}个文件.zip`)
+  } catch (error) {
+    toast.error(errorText(error))
+  } finally {
+    downloadingZip.value = false
+  }
+}
 
 async function previewFile(fileId: string) {
   if (openingFile.value) return
@@ -133,6 +151,16 @@ const busyText = computed(() => {
         resultFiles, running: busy, failed: !!failure, deleted: progress.deleted,
       }" @changed="emit('refresh')" />
 
+      <!-- 超过 3 个输出文件时以文件夹形式汇聚展示，支持打开浏览与一键脱敏还原打包下载 -->
+      <OutputFolderCard
+        v-if="resultFiles.length > OUTPUT_FOLDER_THRESHOLD"
+        :name="resultFolderName"
+        :files="resultFiles"
+        variant="card"
+        :opening-file-id="openingFile"
+        @preview="(file) => previewFile(file.file_id)"
+      />
+
       <!-- 校验、比对与错误详情：默认收起 -->
       <div v-if="hasDetails">
         <button class="flex items-center gap-1 text-xs text-mute hover:text-ink" :aria-expanded="showDetail" @click="showDetail = !showDetail">
@@ -176,11 +204,16 @@ const busyText = computed(() => {
     <div class="flex flex-wrap items-center gap-2 border-t border-line px-4 py-3">
       <StatusPill :status="pillStatus" :label="STATUS_LABEL[progress.status]" class="shrink-0 whitespace-nowrap" />
       <div v-if="resultFiles.length || (progress.saved && customerId)" class="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
-        <div v-for="file in resultFiles" :key="file.file_id" class="flex max-w-full flex-wrap items-center gap-2">
-          <span v-if="resultFiles.length > 1" class="min-w-0 break-words text-xs text-mute">{{ file.filename }}</span>
-          <button type="button" class="btn-line h-7 gap-1 rounded-lg px-2.5 py-0 text-xs" :disabled="!!openingFile" :aria-label="`查看 ${file.filename}`" @click="previewFile(file.file_id)"><LoaderCircle v-if="openingFile === file.file_id" class="size-3.5 animate-spin" /><Eye v-else class="size-3.5" />查看</button>
-          <a :href="file.download_url" class="btn-ink h-7 gap-1 rounded-lg px-2.5 py-0 text-xs" :aria-label="`下载 ${file.filename}`"><Download class="size-3.5" />下载</a>
-        </div>
+        <template v-if="resultFiles.length <= OUTPUT_FOLDER_THRESHOLD">
+          <div v-for="file in resultFiles" :key="file.file_id" class="flex max-w-full flex-wrap items-center gap-2">
+            <span v-if="resultFiles.length > 1" class="min-w-0 break-words text-xs text-mute">{{ file.filename }}</span>
+            <button type="button" class="btn-line h-7 gap-1 rounded-lg px-2.5 py-0 text-xs" :disabled="!!openingFile" :aria-label="`查看 ${file.filename}`" @click="previewFile(file.file_id)"><LoaderCircle v-if="openingFile === file.file_id" class="size-3.5 animate-spin" /><Eye v-else class="size-3.5" />查看</button>
+            <a :href="file.download_url" class="btn-ink h-7 gap-1 rounded-lg px-2.5 py-0 text-xs" :aria-label="`下载 ${file.filename}`"><Download class="size-3.5" />下载</a>
+          </div>
+          <button v-if="resultFiles.length >= 2" type="button" class="btn-line h-7 gap-1 rounded-lg px-2.5 py-0 text-xs" :disabled="downloadingZip" @click="downloadAllResultZip">
+            <LoaderCircle v-if="downloadingZip" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载 (.zip)
+          </button>
+        </template>
         <RouterLink v-if="progress.saved && customerId" :to="{ name: 'customer', params: { id: customerId }, query: { tab: 'recipes' } }" class="btn-text">
           在客户页查看<ExternalLink class="size-3.5" />
         </RouterLink>

@@ -108,6 +108,9 @@ def restore_types(file_id: str, source: Path, target: Path) -> bool:
     with session_scope() as db:
         row = db.get(PrivacyFile, file_id)
         origin = {sheet: dict(columns) for sheet, columns in ((row.origin if row is not None else None) or {}).items()}
+    # 没有任何原本是数字的列需要恢复数字类型（例如所有系统生成的输出文件）时直接跳过整表解析，交由 XML 替换快速还原。
+    if not any(kind == "number" for columns in origin.values() for kind in columns.values()):
+        return False
     desired = []
     for sheet in read_cached(source):
         numbers, frame = origin.get(sheet.name, {}), sheet.df.copy()

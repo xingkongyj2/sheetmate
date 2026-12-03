@@ -10,10 +10,12 @@ import { fileApi, runApi } from '@/api'
 import type { RecipeArtifact, RecipeToolKind, StepReport } from '@/api/types'
 import BaseModal from '@/components/common/BaseModal.vue'
 import DataTable from '@/components/common/DataTable.vue'
+import OutputFolderCard from '@/components/common/OutputFolderCard.vue'
 import ScriptFile from '@/components/common/ScriptFile.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import TableViewer from '@/components/common/TableViewer.vue'
 import { duration, percent } from '@/composables/chatModel'
+import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD } from '@/composables/deliveryFiles'
 import { recipeToolKind, recipeToolLabel } from '@/composables/recipeTools'
 import { scriptReferences } from '@/composables/scriptPresentation'
 import { useFilePreview } from '@/composables/useFilePreview'
@@ -93,6 +95,11 @@ const warnings = computed(() => props.report?.warnings ?? [])
 // ---- 中间结果 ----
 type StepFile = RecipeArtifact & { table?: string; sheets?: { rows: number; cols: number }[] }
 const files = computed(() => ((props.report?.output_files ?? []) as StepFile[]).filter((file) => file.file_id))
+const stepFolderFiles = computed(() => files.value.map((file) => ({
+  file_id: file.file_id!,
+  filename: file.filename || file.name || file.table || '中间结果',
+  download_url: file.download_url || fileApi.downloadUrl(file.file_id!),
+})))
 const fileLabel = (file: StepFile) => file.table || file.name || file.filename || '中间结果'
 const fileMeta = (file: StepFile) => {
   const sheet = file.sheets?.[0]
@@ -166,7 +173,14 @@ async function loadFull(offset: number, limit: number) {
       <!-- 中间结果 -->
       <section v-if="files.length">
         <h4 class="sec-title">中间结果<small>{{ files.length }}</small></h4>
-        <ul class="card">
+        <OutputFolderCard
+          v-if="files.length > OUTPUT_FOLDER_THRESHOLD"
+          :name="inferOutputFolderName(stepFolderFiles, `${name} 输出文件`)"
+          :files="stepFolderFiles"
+          variant="card"
+          @preview="(file) => openFilePreview(file.file_id)"
+        />
+        <ul v-else class="card">
           <li v-for="file in files" :key="file.file_id" class="flex items-center gap-3">
             <FileSpreadsheet class="size-5 shrink-0 text-ink" />
             <button type="button" class="file-name" :title="file.filename || file.name" @click="openFilePreview(file.file_id!)">{{ fileLabel(file) }}</button>

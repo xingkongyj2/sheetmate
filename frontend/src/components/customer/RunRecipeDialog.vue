@@ -14,8 +14,10 @@ import { errorText } from '@/api/http'
 import type { CustomerWorkflow, FileInfo } from '@/api/types'
 import RecipeIcon from '@/components/brand/RecipeIcon.vue'
 import BaseModal from '@/components/common/BaseModal.vue'
+import OutputFolderCard from '@/components/common/OutputFolderCard.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import { addProgressFile, applyRecipeEvent, newProgress, timeAgo, type FileArtifact, type RecipeProgress, type StepState } from '@/composables/chatModel'
+import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD } from '@/composables/deliveryFiles'
 import { inputKey, missingColumns, pickSheet, sampleFile, type RunInput } from '@/composables/runInputs'
 import { useFilePreview } from '@/composables/useFilePreview'
 import { useToast } from '@/composables/useToast'
@@ -535,29 +537,39 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
           </button>
         </div>
 
-        <!-- 快捷结果文件：置顶直接查看与下载（超过 5 个时置顶一键打包下载） -->
-        <div v-if="outputFiles.length > 1" class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-line bg-white/90 px-3 py-2 text-xs">
-          <span class="font-medium text-ink">共生成 {{ outputFiles.length }} 个结果文件</span>
-          <button type="button" class="btn-ink h-7 gap-1.5 px-3 py-0 text-xs" :disabled="zippingOutputs" @click="downloadAllOutputsZip">
-            <LoaderCircle v-if="zippingOutputs" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载全部 (.zip)
-          </button>
+        <!-- 快捷结果文件：>3 个汇聚为可打开文件夹，<=3 个直接展示 -->
+        <div v-if="outputFiles.length > OUTPUT_FOLDER_THRESHOLD" class="mt-3">
+          <OutputFolderCard
+            :name="inferOutputFolderName(outputFiles, recipe.name || '流程输出结果')"
+            :files="outputFiles"
+            variant="card"
+            @preview="(file) => openFilePreview(file.file_id)"
+          />
         </div>
-        <ul v-if="outputFiles.length && outputFiles.length <= 5" class="quick-results">
-          <li v-for="file in outputFiles" :key="file.file_id" class="flex items-center gap-3">
-            <span class="output-icon is-sm" aria-hidden="true">
-              <FileSpreadsheet class="size-4" />
-            </span>
-            <button type="button" class="file-name" :title="`查看 ${file.filename}`" @click="previewOutput(file)">{{ file.filename }}</button>
-            <div class="flex shrink-0 items-center gap-2">
-              <button type="button" class="btn-line h-8 gap-1.5 px-3 py-0 text-xs" @click="previewOutput(file)">
-                <Eye class="size-3.5" />查看
-              </button>
-              <a :href="file.download_url" class="btn-ink h-8 gap-1.5 px-3.5 py-0 text-xs">
-                <Download class="size-3.5" />下载
-              </a>
-            </div>
-          </li>
-        </ul>
+        <template v-else-if="outputFiles.length">
+          <div v-if="outputFiles.length > 1" class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-line bg-white/90 px-3 py-2 text-xs">
+            <span class="font-medium text-ink">共生成 {{ outputFiles.length }} 个结果文件</span>
+            <button type="button" class="btn-ink h-7 gap-1.5 px-3 py-0 text-xs" :disabled="zippingOutputs" @click="downloadAllOutputsZip">
+              <LoaderCircle v-if="zippingOutputs" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载全部 (.zip)
+            </button>
+          </div>
+          <ul class="quick-results">
+            <li v-for="file in outputFiles" :key="file.file_id" class="flex items-center gap-3">
+              <span class="output-icon is-sm" aria-hidden="true">
+                <FileSpreadsheet class="size-4" />
+              </span>
+              <button type="button" class="file-name" :title="`查看 ${file.filename}`" @click="previewOutput(file)">{{ file.filename }}</button>
+              <div class="flex shrink-0 items-center gap-2">
+                <button type="button" class="btn-line h-8 gap-1.5 px-3 py-0 text-xs" @click="previewOutput(file)">
+                  <Eye class="size-3.5" />查看
+                </button>
+                <a :href="file.download_url" class="btn-ink h-8 gap-1.5 px-3.5 py-0 text-xs">
+                  <Download class="size-3.5" />下载
+                </a>
+              </div>
+            </li>
+          </ul>
+        </template>
 
         <div
           v-if="bannerError"
@@ -706,11 +718,18 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
       <section v-if="single || (viewItem && viewItem.state !== 'wait')">
         <div class="mb-2 flex items-center justify-between gap-2">
           <h4 class="sec-title !mb-0">输出文件<small v-if="outputFiles.length">{{ outputFiles.length }}</small></h4>
-          <button v-if="outputFiles.length > 1" type="button" class="btn-text h-7 px-2 py-0 text-xs" :disabled="zippingOutputs" @click="downloadAllOutputsZip">
+          <button v-if="outputFiles.length > 1 && outputFiles.length <= OUTPUT_FOLDER_THRESHOLD" type="button" class="btn-text h-7 px-2 py-0 text-xs" :disabled="zippingOutputs" @click="downloadAllOutputsZip">
             <LoaderCircle v-if="zippingOutputs" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载 (.zip)
           </button>
         </div>
-        <ul v-if="outputFiles.length" class="card is-compact max-h-64 overflow-y-auto">
+        <OutputFolderCard
+          v-if="outputFiles.length > OUTPUT_FOLDER_THRESHOLD"
+          :name="inferOutputFolderName(outputFiles, recipe.name || '流程输出结果')"
+          :files="outputFiles"
+          variant="card"
+          @preview="(file) => openFilePreview(file.file_id)"
+        />
+        <ul v-else-if="outputFiles.length" class="card is-compact max-h-64 overflow-y-auto">
           <li v-for="file in outputFiles" :key="file.file_id" class="flex items-center gap-2.5">
             <span class="output-icon is-xs" aria-hidden="true">
               <FileSpreadsheet class="size-3.5" />

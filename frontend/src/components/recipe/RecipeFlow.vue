@@ -5,16 +5,17 @@ const openedFlows = new Set<symbol>()
 
 <script setup lang="ts">
 /** A flow stays on its page: shared canvas, fullscreen layer, resource inspector; fullscreen executes directly on flowchart nodes and resets on close. */
-import { Check, ChevronDown, CircleAlert, Download, Eye, LoaderCircle, LocateFixed, Maximize2, MessageCircleMore, MessageSquare, Minus, Play, Plus, RotateCcw, Square, X } from '@lucide/vue'
+import { Check, ChevronDown, CircleAlert, Download, Eye, Folder, LoaderCircle, LocateFixed, Maximize2, MessageCircleMore, MessageSquare, Minus, Play, Plus, RotateCcw, Square, X } from '@lucide/vue'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
-import { conversationApi, customerApi, recipeApi, runApi } from '@/api'
+import { conversationApi, customerApi, fileApi, recipeApi, runApi } from '@/api'
 import { ApiError, errorText } from '@/api/http'
 import type { StreamHandle } from '@/api/sse'
 import type { CustomerWorkflow, FileInfo, RecipeEditRequest, RecipeFlowData, RecipeJSON } from '@/api/types'
 import type { PickedRunItem } from '@/components/customer/RunRecipeDialog.vue'
 import { addProgressFile, applyRecipeEvent, newProgress, type FileArtifact, type RecipeProgress, type StepState } from '@/composables/chatModel'
+import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD } from '@/composables/deliveryFiles'
 import type { FlowFileNode, FlowSelection, RecipeFlowContext } from '@/composables/recipeFlowInteraction'
 import { conversationMatchesRecipeEdit, recipeEditTarget } from '@/composables/recipeEditing'
 import { useFilePreview } from '@/composables/useFilePreview'
@@ -142,6 +143,47 @@ const fsStates = computed<StepState[]>(() => {
 const fsCurrentStep = computed(() => fsViewRunning.value ? fsStates.value.find((step) => ['running', 'repairing'].includes(step.status)) : undefined)
 const fsCompleted = computed(() => fsStates.value.filter((step) => ['success', 'warning', 'repaired'].includes(step.status)).length)
 const fsOutputFiles = computed(() => fsViewItem.value?.files ?? [])
+const fsZipping = ref(false)
+async function downloadFsZip(files: FileArtifact[], label?: string) {
+  if (fsZipping.value || !files.length) return
+  fsZipping.value = true
+  try {
+    const base = (label || props.context.title || '流程结果').replace(/[\\/:*?"<>|]+/g, '_')
+    await fileApi.downloadZip(files.map((file) => file.file_id), `${base}_${files.length}个文件.zip`)
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    fsZipping.value = false
+  }
+}
+function openFsOutputFolder() {
+  const first = fsFlow.value.output_files?.[0]
+  if (!first) return
+  selection.value = {
+    kind: 'file',
+    file: {
+      key: `output:0:${first.rule_id || first.name}`,
+      direction: 'output',
+      name: first.name,
+      aliases: [],
+      source: first.source,
+      sources: [...(first.sources ?? [])],
+      fileId: first.file_id,
+      mode: first.mode,
+      ruleId: first.rule_id,
+      pattern: first.pattern,
+      extensions: first.extensions ? [...first.extensions] : undefined,
+      minCount: first.min_count,
+      maxCount: first.max_count,
+      description: first.description,
+      sampleNames: first.sample_names ? [...first.sample_names] : undefined,
+      sampleCount: first.sample_count,
+      stepId: first.step_id,
+      batchCount: first.batch_count ?? fsOutputFiles.value.length,
+      batchFileIds: first.batch_file_ids ? [...first.batch_file_ids] : fsOutputFiles.value.map((file) => file.file_id),
+    },
+  }
+}
 const fsBatchInfo = computed(() => (fsItems.value.length > 1 && fsViewItem.value
   ? { index: fsViewIndex.value + 1, total: fsItems.value.length, filename: fsViewItem.value.title } : undefined))
 const fsBatchFinished = computed(() => fsItems.value.filter((item) => item.state === 'done' || item.state === 'failed').length)
@@ -165,10 +207,10 @@ const fsFlow = computed<RecipeFlowData>(() => {
     byFile.set(groupKey, existing)
   }
   const inputFiles = byFile.size ? [...byFile.values()] : base.input_files
-  const outputFiles = item.files.length > 5
+  const outputFiles = item.files.length > OUTPUT_FOLDER_THRESHOLD
     ? [{
       ...(base.output_files?.find((o) => o.mode === 'dynamic') ?? { ref: '', source: '', sources: [] }),
-      name: `共 ${item.files.length} 个输出文件`,
+      name: inferOutputFolderName(item.files, `共 ${item.files.length} 个输出文件`),
       mode: 'dynamic' as const,
       batch_count: item.files.length,
       batch_file_ids: item.files.map((file) => file.file_id),
@@ -733,9 +775,13 @@ onBeforeUnmount(() => {
                       <Check v-else-if="item.state === 'done'" class="size-3.5 shrink-0 text-success" />
                       <CircleAlert v-else-if="item.state === 'failed'" class="size-3.5 shrink-0 text-error" />
                       <span v-else class="shrink-0 text-[11px] text-faint">{{ item.state === 'skipped' ? '已跳过' : '等待' }}</span>
-                      <template v-if="item.files.length">
+                      <template v-if="item.files.length === 1">
                         <button type="button" class="icon-btn size-6 shrink-0" title="查看结果" @click="openFilePreview(item.files[0]!.file_id)"><Eye class="size-3.5" /></button>
                         <a :href="item.files[0]!.download_url" class="icon-btn size-6 shrink-0" title="下载结果"><Download class="size-3.5" /></a>
+                      </template>
+                      <template v-else-if="item.files.length > 1">
+                        <span class="shrink-0 text-[11px] tabular-nums text-mute">{{ item.files.length }}个</span>
+                        <button type="button" class="icon-btn size-6 shrink-0" :disabled="fsZipping" :title="`打包下载全部 ${item.files.length} 个文件 (.zip)`" @click="downloadFsZip(item.files, item.title)"><LoaderCircle v-if="fsZipping" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" /></button>
                       </template>
                     </li>
                   </ol>
@@ -760,7 +806,7 @@ onBeforeUnmount(() => {
                     </button>
                   </template>
 
-                  <template v-if="!fsViewRunning && fsOutputFiles.length">
+                  <template v-if="!fsViewRunning && fsOutputFiles.length === 1">
                     <span class="h-3.5 w-px shrink-0 bg-line" />
                     <button type="button" class="flow-hud-btn" title="查看结果文件" @click="openFilePreview(fsOutputFiles[0]!.file_id)">
                       <Eye class="size-3.5" />查看
@@ -768,6 +814,15 @@ onBeforeUnmount(() => {
                     <a :href="fsOutputFiles[0]!.download_url" class="flow-hud-btn is-primary" title="下载结果文件">
                       <Download class="size-3.5" />下载
                     </a>
+                  </template>
+                  <template v-else-if="!fsViewRunning && fsOutputFiles.length > 1">
+                    <span class="h-3.5 w-px shrink-0 bg-line" />
+                    <button type="button" class="flow-hud-btn" :title="`打开输出文件夹（${fsOutputFiles.length} 个文件）`" @click="openFsOutputFolder">
+                      <Folder class="size-3.5" />文件夹 ({{ fsOutputFiles.length }})
+                    </button>
+                    <button type="button" class="flow-hud-btn is-primary" :disabled="fsZipping" :title="`打包下载全部 ${fsOutputFiles.length} 个文件 (.zip)`" @click="downloadFsZip(fsOutputFiles, fsViewItem?.title)">
+                      <LoaderCircle v-if="fsZipping" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载
+                    </button>
                   </template>
                 </div>
               </div>

@@ -8,7 +8,9 @@ import { Download, Eye, FileSpreadsheet, ShieldCheck } from '@lucide/vue'
 import { computed } from 'vue'
 
 import type { FileInfo, RecipeFlowData, RecipeJSON } from '@/api/types'
+import OutputFolderCard, { type OutputFolderFile } from '@/components/common/OutputFolderCard.vue'
 import type { StepState } from '@/composables/chatModel'
+import { inferOutputFolderName, isDeliveredOutput, OUTPUT_FOLDER_THRESHOLD } from '@/composables/deliveryFiles'
 import { executionFileSize } from '@/composables/executionPresentation'
 import { flowInputFiles, flowOutputFiles } from '@/composables/recipeFlow'
 import { inspectorFileMatches } from '@/composables/recipeFlowInspector'
@@ -33,7 +35,8 @@ const fieldMapping = computed(() => Object.entries(props.recipe.field_mapping ??
 const newest = (list: FileInfo[]) => [...list].sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0] ?? null
 const fileMeta = (file: FileInfo) => [file.sheets.length ? `${file.sheets.length} 张表` : '', file.size > 0 ? executionFileSize(file.size) : '']
   .filter(Boolean).join(' · ')
-const match = (node: FlowFileNode) => (props.files ? newest(inspectorFileMatches(node, props.flow, props.files, props.states)) : null)
+const matchAll = (node: FlowFileNode) => (props.files ? inspectorFileMatches(node, props.flow, props.files, props.states) : [])
+const match = (node: FlowFileNode) => newest(matchAll(node))
 
 const inputFiles = computed(() => flowInputFiles(props.flow).map((item, index) => {
   const node: FlowFileNode = { key: `input:${index}`, direction: 'input', name: item.name, aliases: [...item.aliases], pattern: item.file_pattern, fileId: item.file_id }
@@ -46,13 +49,44 @@ const outputFiles = computed(() => flowOutputFiles(props.flow).map((item, index)
     mode: item.mode, ruleId: item.rule_id, pattern: item.pattern, extensions: item.extensions,
     minCount: item.min_count, maxCount: item.max_count, description: item.description,
     sampleNames: item.sample_names, sampleCount: item.sample_count, stepId: item.step_id,
+    batchCount: item.batch_count, batchFileIds: item.batch_file_ids,
   }
+  const matched = matchAll(node).filter(isDeliveredOutput)
   const sheets = item.sources?.length || (item.source ? 1 : 0)
   const ruleHint = item.mode === 'dynamic'
     ? (item.description || outputRuleSummary(item))
     : linked.value ? '运行后生成' : sheets ? `${sheets} 张表` : ''
-  return { node, file: item.mode === 'dynamic' ? null : match(node), dynamic: item.mode === 'dynamic', hint: ruleHint }
+  const isFolder = matched.length > OUTPUT_FOLDER_THRESHOLD || (item.mode === 'dynamic' && matched.length > 1)
+  return {
+    node,
+    file: isFolder ? null : (matched[0] ?? null),
+    matched,
+    isFolder,
+    folderName: isFolder ? inferOutputFolderName(matched, item.name || '输出文件夹') : item.name,
+    dynamic: item.mode === 'dynamic',
+    hint: ruleHint,
+  }
 }))
+const aggregatedOutputFiles = computed(() => {
+  if (outputFiles.value.length <= OUTPUT_FOLDER_THRESHOLD) return null
+  const allMatched = [...new Map(outputFiles.value.flatMap((item) => item.matched).map((file) => [file.file_id, file])).values()]
+  return {
+    name: inferOutputFolderName(
+      allMatched.length ? allMatched : outputFiles.value.map((item) => ({ filename: item.node.name })),
+      `${props.recipe.name || '流程'} 输出文件`,
+    ),
+    matched: allMatched,
+    declaredNames: outputFiles.value.map((item) => item.node.name),
+  }
+})
+const outputTotalCount = computed(() => {
+  const matchedIds = new Set(outputFiles.value.flatMap((item) => item.matched.map((file) => file.file_id)))
+  return Math.max(outputFiles.value.length, matchedIds.size)
+})
+function previewOutputFile(file: OutputFolderFile) {
+  const full = props.files?.find((item) => item.file_id === file.file_id)
+  openFilePreview(full ?? file.file_id)
+}
 function stepInstruction(step: RecipeJSON['steps'][number]): string {
   if (recipeToolKind(step) !== 'logic') return ''
   const raw = step.params?.instruction
@@ -103,24 +137,58 @@ function stepInstruction(step: RecipeJSON['steps'][number]): string {
     </section>
 
     <section v-if="outputFiles.length" class="mod">
-      <h2 class="mod-title">输出文件<small>{{ outputFiles.length }}</small></h2>
-      <ul class="mod-card mod-rows">
-        <li v-for="item in outputFiles" :key="item.node.key" class="file-row">
+      <h2 class="mod-title">输出文件<small>{{ outputTotalCount }}</small></h2>
+      <template v-if="aggregatedOutputFiles && aggregatedOutputFiles.matched.length">
+        <OutputFolderCard
+          :name="aggregatedOutputFiles.name"
+          :files="aggregatedOutputFiles.matched"
+          variant="card"
+          show-privacy
+          @preview="previewOutputFile"
+        />
+      </template>
+      <details v-else-if="aggregatedOutputFiles" class="mod-card group/out !py-3">
+        <summary class="flex cursor-pointer list-none items-center gap-2.5 text-sm font-semibold text-ink [&::-webkit-details-marker]:hidden">
           <FileSpreadsheet class="size-5 shrink-0 text-ink" />
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <button v-if="item.file" type="button" class="file-name" :title="`查看 ${item.file.filename}`" @click="openFilePreview(item.file)">{{ item.node.name }}</button>
-              <span v-else class="file-name" :class="{ 'is-missing': linked && !item.dynamic }">{{ item.node.name }}</span>
-              <span v-if="item.dynamic" class="kind-tag">动态规则</span>
+          <span class="min-w-0 flex-1 truncate">{{ aggregatedOutputFiles.name }}</span>
+          <span class="rounded-full bg-black/[0.055] px-2 py-0.5 text-[11px] font-medium tabular-nums text-mute">{{ aggregatedOutputFiles.declaredNames.length }} 个文件</span>
+          <span class="text-xs font-normal text-faint">点击展开</span>
+        </summary>
+        <ul class="mt-2.5 max-h-72 divide-y divide-[#f0f0f4] overflow-y-auto border-t border-[#f0f0f4] pt-1">
+          <li v-for="name in aggregatedOutputFiles.declaredNames" :key="name" class="py-2 text-xs text-mute">{{ name }}</li>
+        </ul>
+      </details>
+      <div v-else class="space-y-3">
+        <template v-for="item in outputFiles" :key="item.node.key">
+          <OutputFolderCard
+            v-if="item.isFolder"
+            :name="item.folderName"
+            :files="item.matched"
+            :subtitle="item.hint"
+            :badge="item.dynamic ? '动态规则' : ''"
+            variant="card"
+            show-privacy
+            @preview="previewOutputFile"
+          />
+        </template>
+        <ul v-if="outputFiles.some((item) => !item.isFolder)" class="mod-card mod-rows">
+          <li v-for="item in outputFiles.filter((entry) => !entry.isFolder)" :key="item.node.key" class="file-row">
+            <FileSpreadsheet class="size-5 shrink-0 text-ink" />
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <button v-if="item.file" type="button" class="file-name" :title="`查看 ${item.file.filename}`" @click="openFilePreview(item.file)">{{ item.file.filename || item.node.name }}</button>
+                <span v-else class="file-name" :class="{ 'is-missing': linked && !item.dynamic }">{{ item.node.name }}</span>
+                <span v-if="item.dynamic" class="kind-tag">动态规则</span>
+              </div>
+              <p v-if="item.file || item.hint" class="mt-0.5 text-xs text-faint">{{ item.file ? fileMeta(item.file) : item.hint }}</p>
             </div>
-            <p v-if="item.file || item.hint" class="mt-0.5 text-xs text-faint">{{ item.file ? fileMeta(item.file) : item.hint }}</p>
-          </div>
-          <span v-if="item.file" class="flex shrink-0 items-center">
-            <button type="button" class="icon-btn" title="查看" :aria-label="`查看 ${item.file.filename}`" @click="openFilePreview(item.file)"><Eye class="size-4" /></button>
-            <a :href="item.file.download_url" class="icon-btn" title="下载" :aria-label="`下载 ${item.file.filename}`"><Download class="size-4" /></a>
-          </span>
-        </li>
-      </ul>
+            <span v-if="item.file" class="flex shrink-0 items-center">
+              <button type="button" class="icon-btn" title="查看" :aria-label="`查看 ${item.file.filename}`" @click="openFilePreview(item.file)"><Eye class="size-4" /></button>
+              <a :href="item.file.download_url" class="icon-btn" title="下载" :aria-label="`下载 ${item.file.filename}`"><Download class="size-4" /></a>
+            </span>
+          </li>
+        </ul>
+      </div>
     </section>
 
     <section v-if="recipe.validation_rules.length" class="mod">

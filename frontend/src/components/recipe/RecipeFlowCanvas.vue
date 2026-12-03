@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /** Shared flow canvas; selection and inspection are managed by the containing view. */
-import { Check, CircleAlert, Sheet, LoaderCircle, TriangleAlert, Wrench } from '@lucide/vue'
+import { Check, CircleAlert, Folder, Sheet, LoaderCircle, TriangleAlert, Wrench } from '@lucide/vue'
 import { computed } from 'vue'
 
 import type { FlowStep, RecipeFlowData } from '@/api/types'
 import RecipeIcon, { type RecipeIconKind } from '@/components/brand/RecipeIcon.vue'
 import { formulaArt, percent, type StepState } from '@/composables/chatModel'
+import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD } from '@/composables/deliveryFiles'
 import { flowInputFiles, flowOutputFiles } from '@/composables/recipeFlow'
 import type { FlowFileNode } from '@/composables/recipeFlowInteraction'
 import { outputRuleSummary, recipeStepTitle, recipeToolKind, recipeToolLabel } from '@/composables/recipeTools'
@@ -88,7 +89,27 @@ const inputs = computed<FlowFileNode[]>(() => {
 })
 const outputs = computed<FlowFileNode[]>(() => {
   const files = flowOutputFiles(props.flow)
-  return files.length ? files.map((file, index) => ({
+  if (!files.length) return [{ key: 'output:unrecorded', direction: 'output', name: '输出文件未记录', aliases: [] }]
+  // 流程定义或运行结果超过 3 个输出文件时，在画布中汇聚为单个文件夹节点，点击即可打开文件夹查看或打包下载。
+  if (files.length > OUTPUT_FOLDER_THRESHOLD) {
+    const fileIds = files.map((file) => file.file_id).filter((id): id is string => Boolean(id))
+    const sources = [...new Set(files.flatMap((file) => [file.source, ...(file.sources ?? [])]).filter(Boolean))]
+    const folderName = inferOutputFolderName(files.map((file) => ({ filename: file.name })), `共 ${files.length} 个输出文件`)
+    return [{
+      key: `output:folder:${files.length}`,
+      direction: 'output',
+      name: folderName,
+      aliases: [],
+      source: sources[0],
+      sources,
+      mode: 'dynamic',
+      sampleNames: files.slice(0, 5).map((file) => file.name),
+      sampleCount: files.length,
+      batchCount: files.length,
+      batchFileIds: fileIds.length ? fileIds : undefined,
+    }]
+  }
+  return files.map((file, index) => ({
     key: `output:${index}:${file.rule_id || file.name}`, direction: 'output', name: file.name,
     aliases: [], source: file.source, sources: [...(file.sources ?? [])],
     fileId: file.file_id,
@@ -104,10 +125,13 @@ const outputs = computed<FlowFileNode[]>(() => {
     stepId: file.step_id,
     batchCount: file.batch_count,
     batchFileIds: file.batch_file_ids ? [...file.batch_file_ids] : undefined,
-  })) : [{ key: 'output:unrecorded', direction: 'output', name: '输出文件未记录', aliases: [] }]
+  }))
 })
+function isOutputFolderNode(file: FlowFileNode): boolean {
+  return file.direction === 'output' && ((file.batchCount ?? 0) > 1 || (file.sampleCount ?? 0) > OUTPUT_FOLDER_THRESHOLD || file.mode === 'dynamic')
+}
 function outputSubtitle(file: FlowFileNode): string {
-  if (file.batchCount && file.batchCount > 1) return '点击查看或打包下载'
+  if (file.batchCount && file.batchCount > 1) return `共 ${file.batchCount} 个文件 · 点击打开或打包下载`
   if (file.mode === 'dynamic') {
     return outputRuleSummary({
       mode: 'dynamic', pattern: file.pattern, extensions: file.extensions,
@@ -226,7 +250,10 @@ const inputTone = computed<Tone>(() => props.flow.steps[0] ? stepTone(props.flow
           :aria-pressed="selectedFileKey === file.key"
           @click="emit('selectFile', file)"
         >
-          <span class="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-white/14"><RecipeIcon kind="output" :size="16" bare /></span>
+          <span class="flex size-[26px] shrink-0 items-center justify-center rounded-lg" :class="isOutputFolderNode(file) ? 'bg-[#fff5db]/20 text-[#ffd77a]' : 'bg-white/14'">
+            <Folder v-if="isOutputFolderNode(file)" class="size-4" aria-hidden="true" />
+            <RecipeIcon v-else kind="output" :size="16" bare />
+          </span>
           <span class="min-w-0 leading-tight">
             <span class="recipe-flow-file-name block text-[13px] font-medium">{{ file.name }}</span>
             <span v-if="!compact && outputSubtitle(file)" class="mt-0.5 block text-[11px] text-white/70">{{ outputSubtitle(file) }}</span>
@@ -303,9 +330,13 @@ const inputTone = computed<Tone>(() => props.flow.steps[0] ? stepTone(props.flow
         :aria-pressed="selectedFileKey === file.key"
         @click="emit('selectFile', file)"
       >
-        <span class="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-white/14"><RecipeIcon kind="output" :size="16" bare /></span>
+        <span class="flex size-[26px] shrink-0 items-center justify-center rounded-lg" :class="isOutputFolderNode(file) ? 'bg-[#fff5db]/20 text-[#ffd77a]' : 'bg-white/14'">
+          <Folder v-if="isOutputFolderNode(file)" class="size-4" aria-hidden="true" />
+          <RecipeIcon v-else kind="output" :size="16" bare />
+        </span>
         <span class="min-w-0 leading-tight">
           <span class="recipe-flow-file-name block text-[13px] font-medium">{{ file.name }}</span>
+          <span v-if="!compact && outputSubtitle(file)" class="mt-0.5 block text-[11px] text-white/70">{{ outputSubtitle(file) }}</span>
         </span>
       </button>
     </div>

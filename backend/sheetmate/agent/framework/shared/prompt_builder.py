@@ -156,18 +156,30 @@ def build_system_prompt(ctx: AgentContext, message: str, *, thinking: bool = Fal
                 tag += f"，run_id={script_run_id}"
         table_lines.append(AGENT_TABLE_LINE.format(name=t.name, label=t.label, rows=t.rows, cols=len(t.columns),
                                                    tag=tag, columns=cols))
-    available_files = ctx.host.list_files()
+    available_files = [
+        item for item in ctx.host.list_files()
+        if not item.get("intermediate") and item.get("delivery_status") not in {"intermediate", "superseded"}
+    ]
     if ctx.table_filter is not None:
         allowed_file_ids = {table.file_id for table in tables if table.file_id}
         available_files = [item for item in available_files if item.get("file_id") in allowed_file_ids]
     files = [f for f in available_files if not f.get("tables")]
     replacements = [{"file_id": file["file_id"], "filename": file["filename"]} for file in available_files
                     if file["file_id"] in ctx.replace_file_ids]
-    saving_rule = (
-        "\n本轮更新这些已有结果：" + json.dumps(replacements, ensure_ascii=False)
-        + "。基于用户指定对象继续调整或重算，沿用结果名称；新结果核对成功后由系统替换当前交付，不自行删除文件。"
-        if replacements else "\n本轮未选定替换目标；需要生成文件时作为独立结果交付，已有适用文件直接使用。"
-    )
+    if len(replacements) > 10:
+        sample_names = "、".join(f"「{item['filename']}」" for item in replacements[:5])
+        saving_rule = (
+            f"\n本轮将更新上一批共 {len(replacements)} 个已有结果文件（如 {sample_names} 等）。"
+            "基于用户要求直接生成正确的最终版本并沿用标准文件名即可；"
+            "新结果核对成功后系统会自动替换整批旧交付、清理中间候选并恢复标准文件名，不要调用 rename_files 给旧输出改名或加「旧版_」前缀。"
+        )
+    elif replacements:
+        saving_rule = (
+            "\n本轮更新这些已有结果：" + json.dumps(replacements, ensure_ascii=False)
+            + "。基于用户指定对象继续调整或重算，沿用结果名称；新结果核对成功后由系统替换当前交付、清理中间候选并恢复标准文件名，不要调用 rename_files 给输出改名。"
+        )
+    else:
+        saving_rule = "\n本轮未选定替换目标；需要生成文件时作为独立结果交付，已有适用文件直接使用。不要调用 rename_files 给输出文件加「旧版_」前缀。"
     non_output_files = [f for f in files if f.get("kind") != "output"]
     output_files = [f for f in files if f.get("kind") == "output"]
     shown_files = [*non_output_files, *output_files[:30]]

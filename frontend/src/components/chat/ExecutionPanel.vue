@@ -7,8 +7,10 @@ import { conversationApi, fileApi } from '@/api'
 import { errorText } from '@/api/http'
 import type { ConversationDetail, FileInfo, RecipeBrief, RecipeFlowData, TableBrief } from '@/api/types'
 import WorkspaceEmptyIcon from '@/components/brand/WorkspaceEmptyIcon.vue'
+import OutputFolderCard, { type OutputFolderFile } from '@/components/common/OutputFolderCard.vue'
 import RecipeFlow from '@/components/recipe/RecipeFlow.vue'
 import type { RecipeProgress, UiMessage } from '@/composables/chatModel'
+import { groupOutputFiles } from '@/composables/deliveryFiles'
 import { executionFileGroups, executionRecipeSections, executionTableKey, executionTables } from '@/composables/executionPresentation'
 import { isArchiveFile } from '@/composables/filePresentation'
 import { progressFlow } from '@/composables/recipeFlow'
@@ -56,8 +58,23 @@ const progresses = computed(() => (props.message?.artifacts ?? []).flatMap((arti
 const recipeSections = computed(() => executionRecipeSections(props.detail?.recipes ?? [], progresses.value))
 const tables = computed(() => executionTables(props.detail?.tables ?? []))
 const fileGroups = computed(() => executionFileGroups(props.detail?.files ?? []).filter((group) => group.files.length))
-// 每个表格文件有没有做过脱敏识别：打开「文件」tab 时才取，刚上传的文件会自己更新状态
-const privacy = usePrivacyStatus(() => (tab.value === 'files' ? fileGroups.value.flatMap((group) => group.files.map((file) => file.file_id)) : []))
+const fileEntriesByGroup = computed(() => {
+  const map = new Map<string, ReturnType<typeof groupOutputFiles<FileInfo>>>()
+  for (const group of fileGroups.value) {
+    map.set(
+      group.key,
+      group.key === 'output'
+        ? groupOutputFiles(group.files)
+        : group.files.map((file) => ({ kind: 'file' as const, key: file.file_id, file })),
+    )
+  }
+  return map
+})
+const filesById = computed(() => new Map((props.detail?.files ?? []).map((file) => [file.file_id, file])))
+// 每个表格文件有没有做过脱敏识别：打开「文件」tab 时才取，文件夹内的文件在打开文件夹时按需懒加载
+const privacy = usePrivacyStatus(() => (tab.value === 'files'
+  ? [...fileEntriesByGroup.value.values()].flatMap((entries) => entries.flatMap((entry) => (entry.kind === 'file' ? [entry.file.file_id] : [])))
+  : []))
 const emptyState = computed<{ kind: 'recipes' | 'files' | 'data'; text: string } | null>(() => {
   if (tab.value === 'recipes' && !recipeSections.value.saved.length && !recipeSections.value.progresses.length) {
     return { kind: 'recipes', text: '暂无已保存的流程' }
@@ -163,6 +180,29 @@ async function removeFile(file: FileInfo) {
       : '删除后，这个文件不再出现在工作区里。',
     confirmText: '删除文件',
     action: () => fileApi.remove(file.file_id, undefined, undefined, conversationId),
+  })) return
+  emit('refresh')
+}
+function openFolderFile(file: OutputFolderFile) {
+  const full = filesById.value.get(file.file_id)
+  if (full) emit('openFile', full)
+}
+async function removeFolderFile(file: OutputFolderFile) {
+  const full = filesById.value.get(file.file_id)
+  if (full) await removeFile(full)
+}
+async function removeFolder(name: string, files: OutputFolderFile[]) {
+  if (!props.detail || !files.length) return
+  const conversationId = props.detail.id
+  const boundCustomer = props.detail.customer
+  if (!await confirmDelete({
+    title: '删除整个输出文件夹？',
+    target: `${name}（共 ${files.length} 个文件）`,
+    description: boundCustomer
+      ? `删除后，这 ${files.length} 个输出文件会从当前对话和客户「${boundCustomer.name}」的文件列表中同步移除。`
+      : `删除后，这 ${files.length} 个输出文件将从工作区移除。`,
+    confirmText: `删除全部 ${files.length} 个文件`,
+    action: () => fileApi.batchRemove(files.map((file) => file.file_id), { conversationId }),
   })) return
   emit('refresh')
 }
@@ -317,18 +357,34 @@ onBeforeUnmount(() => {
               {{ downloadingGroup === group.key ? '打包中…' : '打包下载' }}
             </button>
           </div>
-          <div v-for="file in group.files" :key="file.file_id" class="mb-1.5 flex items-center gap-2.5 rounded-xl border border-line/80 bg-white px-3 py-2 transition hover:border-ink/20">
-            <FileArchive v-if="isArchiveFile(file)" class="size-4 shrink-0 text-[#4a4743]" />
-            <FileCheck2 v-else-if="file.kind === 'expected'" class="size-4 shrink-0 text-[#4a4743]" />
-            <Sheet v-else class="size-4 shrink-0" :class="file.kind === 'output' ? 'text-ink' : 'text-[#4a4743]'" />
-            <a v-if="isArchiveFile(file)" :href="file.download_url" class="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :title="file.filename">{{ file.filename }}</a>
-            <button v-else type="button" class="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :title="file.filename" :aria-label="`查看 ${file.filename}`" @click="emit('openFile', file)">{{ file.filename }}</button>
-            <div class="-mr-1.5 flex shrink-0 items-center">
-              <PrivacyStatusIcon :status="privacy[file.file_id]" :file="file" :conversation-id="detail?.id" class="size-7" />
-              <a :href="file.download_url" class="icon-btn size-7" :aria-label="`下载 ${file.filename}`" title="下载"><Download class="size-4" /></a>
-              <button type="button" class="icon-btn size-7 hover:text-error" :aria-label="`删除 ${file.filename}`" title="删除" @click="removeFile(file)"><Trash2 class="size-4" /></button>
+          <template v-for="entry in (fileEntriesByGroup.get(group.key) ?? [])" :key="entry.key">
+            <OutputFolderCard
+              v-if="entry.kind === 'folder'"
+              class="mb-1.5"
+              :name="entry.name"
+              :files="entry.files"
+              :created-at="entry.createdAt"
+              variant="compact"
+              removable
+              show-privacy
+              :conversation-id="detail?.id"
+              @preview="openFolderFile"
+              @remove-file="removeFolderFile"
+              @remove-folder="(files) => removeFolder(entry.name, files)"
+            />
+            <div v-else class="mb-1.5 flex items-center gap-2.5 rounded-xl border border-line/80 bg-white px-3 py-2 transition hover:border-ink/20">
+              <FileArchive v-if="isArchiveFile(entry.file)" class="size-4 shrink-0 text-[#4a4743]" />
+              <FileCheck2 v-else-if="entry.file.kind === 'expected'" class="size-4 shrink-0 text-[#4a4743]" />
+              <Sheet v-else class="size-4 shrink-0" :class="entry.file.kind === 'output' ? 'text-ink' : 'text-[#4a4743]'" />
+              <a v-if="isArchiveFile(entry.file)" :href="entry.file.download_url" class="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :title="entry.file.filename">{{ entry.file.filename }}</a>
+              <button v-else type="button" class="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :title="entry.file.filename" :aria-label="`查看 ${entry.file.filename}`" @click="emit('openFile', entry.file)">{{ entry.file.filename }}</button>
+              <div class="-mr-1.5 flex shrink-0 items-center">
+                <PrivacyStatusIcon :status="privacy[entry.file.file_id]" :file="entry.file" :conversation-id="detail?.id" class="size-7" />
+                <a :href="entry.file.download_url" class="icon-btn size-7" :aria-label="`下载 ${entry.file.filename}`" title="下载"><Download class="size-4" /></a>
+                <button type="button" class="icon-btn size-7 hover:text-error" :aria-label="`删除 ${entry.file.filename}`" title="删除" @click="removeFile(entry.file)"><Trash2 class="size-4" /></button>
+              </div>
             </div>
-          </div>
+          </template>
         </div>
       </template>
 

@@ -10,7 +10,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { conversationApi, runApi } from '@/api'
 import { ApiError, errorText } from '@/api/http'
-import type { StreamHandle } from '@/api/sse'
+import type { StreamHandle, StreamOptions } from '@/api/sse'
 import type { AgentEvent, ConversationDetail, FileInfo, RecipeEditRequest, RunSteer, TableBrief } from '@/api/types'
 import ChatWelcomeCharms from '@/components/brand/ChatWelcomeCharms.vue'
 import Mascot from '@/components/brand/Mascot.vue'
@@ -89,10 +89,21 @@ const editingTitle = ref(false)
 const titleDraft = ref('')
 const scroller = ref<HTMLElement | null>(null)
 const content = ref<HTMLElement | null>(null)
+const STREAM_IDLE_TIMEOUT_MS = 45_000   // 后端每 15s 发一次心跳；超过 45s 既无事件也无心跳则判定连接假死
+const STREAM_SILENCE_MS = 35_000        // 看门狗发现超过 35s 无任何字节/心跳即主动断开续传
+const STREAM_LAG_MS = 12_000            // 服务端事件序号持续领先客户端超过 12s 且客户端无进展即主动续传
+
 let handle: StreamHandle | null = null
 let pollTimer = 0
 let watchdogTimer = 0
+let watchdogInFlight = false
 let serverEnded = false      // 看门狗发现服务端任务早已结束，而事件流还挂着
+let streamStalled = false    // 看门狗发现任务仍在运行，但事件流已静默假死或落后服务端
+let streamJobChanged = false // 服务端运行中的任务已切换为新 job，需要整轮重拉快照
+let streamJobId = ''
+let lastServerAheadAt = 0
+let lastObservedClientSeq = 0
+let pendingRetry: (() => void) | null = null
 let usageRefreshTimer = 0
 let usagePendingSince = 0
 let metadataRefreshVersion = 0
@@ -216,6 +227,7 @@ async function load(silent = false) {
   const version = sideRefreshVersion
   const metadataVersion = ++metadataRefreshVersion
   clearTimeout(pollTimer)
+  pendingRetry = null
   if (!silent) loading.value = true
   try {
     const data = await conversationApi.get(props.id)
@@ -231,15 +243,23 @@ async function load(silent = false) {
     if (!streaming.value) {
       steers.value = restoreRunSteers(data.messages, data.pending_steers, data.execution?.execution_id)
       const restored = restoreConversationMessages(committedRunMessages(data.messages), data.running_job)
-      messages.value = restored.messages.map((m) => reactive(m) as UiMessage)
+      const reactiveMessages = restored.messages.map((m) => reactive(m) as UiMessage)
+      messages.value = reactiveMessages
       scrollToBottom(true) // 打开会话（包括后台任务跑完刷新）都停在最新一条
       reconnecting.value = false
       store.patchConversation(props.id, { running: data.running, title: data.title })
       const job = data.running_job
-      if (job) {
-        const assistant = restored.assistant!
+      if (job && restored.assistant) {
+        // 必须传入 messages.value 里的响应式代理，避免 SSE 事件只改原始对象导致界面卡死在加载状态。
+        const assistant = reactiveMessages.find((m) => m.key === restored.assistant!.key) ?? reactive(restored.assistant) as UiMessage
         selectedKey.value = assistant.key
-        void receiveStream(assistant, (onEvent) => conversationApi.events(props.id, job.id, onEvent), true, undefined, job.id)
+        void receiveStream(
+          assistant,
+          (onEvent, options) => conversationApi.events(props.id, job.id, onEvent, undefined, options),
+          true,
+          undefined,
+          job.id,
+        )
       }
       scheduleUsageRefresh()
     }
@@ -259,7 +279,15 @@ async function load(silent = false) {
 
 function schedulePoll(delay = 1000) {
   clearTimeout(pollTimer)
-  if (!disposed) pollTimer = window.setTimeout(() => { void load(true) }, delay)
+  pendingRetry = null
+  if (!disposed) {
+    const run = () => {
+      pendingRetry = null
+      void load(true)
+    }
+    pendingRetry = run
+    pollTimer = window.setTimeout(run, delay)
+  }
 }
 
 async function refreshSide() {
@@ -342,7 +370,15 @@ let resizeObserver: ResizeObserver | null = null
 const privacySwitch = usePrivacySwitch()
 const syncOnFocus = () => {
   void privacySwitch.refresh()
-  if (document.visibilityState === 'visible' && detail.value?.customer && !streaming.value && !loading.value) {
+  if (document.visibilityState !== 'visible') return
+  if (streaming.value) {
+    void checkStreamHealth()
+  } else if (reconnecting.value && pendingRetry) {
+    clearTimeout(pollTimer)
+    const run = pendingRetry
+    pendingRetry = null
+    run()
+  } else if (detail.value?.customer && !loading.value) {
     void refreshSide()
   }
 }
@@ -374,6 +410,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('focus', syncOnFocus)
   document.removeEventListener('visibilitychange', syncOnFocus)
   disposed = true
+  pendingRetry = null
   resizeObserver?.disconnect()
   clearTimeout(pollTimer)
   clearInterval(watchdogTimer)
@@ -585,43 +622,58 @@ async function send(message: string, opts: { attachments?: string[]; thinking?: 
   scrollToBottom(true)
   store.patchConversation(props.id, { running: true })
 
-  await receiveStream(assistant, (onEvent) => conversationApi.chat(
+  await receiveStream(assistant, (onEvent, options) => conversationApi.chat(
     props.id, { message, attachments: opts.attachments, ...(useThinking ? { thinking: true } : {}),
-      ...(opts.recipeEdit ? { recipe_edit: opts.recipeEdit } : {}) }, onEvent,
+      ...(opts.recipeEdit ? { recipe_edit: opts.recipeEdit } : {}) }, onEvent, options,
   ), false, opts.onRejected ? (err) => {
     messages.value = messages.value.filter((item) => item.key !== userMessage.key && item.key !== assistant.key)
     opts.onRejected!(err)
   } : undefined)
 }
 
+function parseEventSeq(id: string | null): number {
+  if (!id) return 0
+  const value = Number.parseInt(id, 10)
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
 async function receiveStream(
   assistant: UiMessage,
-  open: (onEvent: (event: AgentEvent) => void) => StreamHandle,
+  open: (onEvent: (event: AgentEvent) => void, options: StreamOptions) => StreamHandle,
   resuming = false,
   onRejected?: (err: unknown) => void,
   initialJobId?: string,
   reconnectAttempt = 0,
+  initialLastId: string | null = null,
 ) {
+  clearTimeout(pollTimer)
+  pendingRetry = null
   streaming.value = true
   serverEnded = false
+  streamStalled = false
+  streamJobChanged = false
+  streamJobId = initialJobId ?? ''
+  lastServerAheadAt = 0
+  lastObservedClientSeq = parseEventSeq(initialLastId)
   scheduleUsageRefresh()
   startWatchdog()
   let received = false
+  let opened = false
   let retry = false
   let retryDelay = 1000
   let lastStatus = 0
   let aborted = false
-  let activeJobId = initialJobId ?? ''
   const currentHandle = open((event) => {
     if (disposed) return
     received = true
     reconnecting.value = false
+    lastServerAheadAt = 0
     applyEvent(assistant, event)
     const events: AgentEvent[] = event.type === 'stream_snapshot' && Array.isArray(event.events) ? event.events : [event]
     const title = events.filter((item) => item.type === 'title').at(-1)
     const deletionTargets = event.type === 'stream_snapshot' ? messages.value.filter((message) => message !== assistant) : messages.value
     for (const item of events) {
-      if ('job_id' in item && typeof item.job_id === 'string' && item.job_id) activeJobId = item.job_id
+      if ('job_id' in item && typeof item.job_id === 'string' && item.job_id) streamJobId = item.job_id
       if (['steer_queued', 'steer_committed', 'steer_withdrawn'].includes(item.type)) steerRevision++
       steers.value = applyRunSteerEvent(steers.value, item)
       if (item.type === 'recipe_deleted') markRecipeDeleted(deletionTargets, item.recipe_id)
@@ -633,6 +685,13 @@ async function receiveStream(
       store.patchConversation(props.id, { title: title.title })
     }
     if (events.some((item) => ['table', 'file', 'delivery_manifest', 'recipes_changed', 'recipe_deleted'].includes(item.type))) refreshSide()
+  }, {
+    idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+    onOpen: () => {
+      if (disposed) return
+      opened = true
+      reconnecting.value = false
+    },
   })
   handle = currentHandle
   try {
@@ -640,13 +699,17 @@ async function receiveStream(
   } catch (err) {
     if ((err as Error).name === 'AbortError') {
       aborted = true
+      if (streamStalled) {
+        retry = true
+        retryDelay = reconnectAttempt === 0 ? 0 : 1000
+      }
     } else {
       const status = err instanceof ApiError ? err.status : 0
       lastStatus = status
-      retry = received || status === 409 || (resuming && (status === 0 || status >= 500 || status === 404))
+      retry = received || opened || status === 409 || (resuming && (status === 0 || status >= 500 || status === 404))
       if ([401, 403].includes(status)) retry = false
       if (resuming && [404, 409].includes(status)) retryDelay = 0
-      if (onRejected && !received && status >= 400 && status < 500) {
+      if (onRejected && !received && !opened && status >= 400 && status < 500) {
         retry = false
         onRejected(err)
       } else if (!retry) assistant.error = errorText(err)
@@ -654,24 +717,36 @@ async function receiveStream(
   } finally {
     if (disposed || handle !== currentHandle) return
     clearInterval(watchdogTimer)
+    const stalled = streamStalled
+    const jobChanged = streamJobChanged
+    const activeJobId = streamJobId
+    streamStalled = false
+    streamJobChanged = false
+    lastServerAheadAt = 0
     streaming.value = false
     handle = null
     reconnecting.value = retry
     if (retry) {
       const lastId = currentHandle.getLastEventId()
-      if (activeJobId && lastId && !aborted && reconnectAttempt < 3 && (lastStatus === 0 || lastStatus >= 500)) {
+      const progressed = lastId !== null && lastId !== initialLastId
+      const nextAttempt = progressed ? 0 : reconnectAttempt + 1
+      if (activeJobId && lastId && !jobChanged && (!aborted || stalled) && nextAttempt < 3 && (lastStatus === 0 || lastStatus >= 500)) {
         clearTimeout(pollTimer)
-        pollTimer = window.setTimeout(() => {
+        const run = () => {
+          pendingRetry = null
           if (disposed || streaming.value) return
           void receiveStream(
             assistant,
-            (onEvent) => conversationApi.events(props.id, activeJobId, onEvent, lastId),
+            (onEvent, options) => conversationApi.events(props.id, activeJobId, onEvent, lastId, options),
             true,
             undefined,
             activeJobId,
-            reconnectAttempt + 1,
+            nextAttempt,
+            lastId,
           )
-        }, retryDelay)
+        }
+        pendingRetry = run
+        pollTimer = window.setTimeout(run, retryDelay)
       } else {
         schedulePoll(retryDelay)
       }
@@ -688,21 +763,59 @@ async function receiveStream(
   }
 }
 
-/** 事件流在处理时可能被网络或代理悄悄掐断而不报错：定期问服务端任务还在不在，已经结束就收尾并按保存的结果重建。 */
+/** 事件流在处理时可能被网络或代理悄悄掐断、缓冲或假死而不报错：定期巡检服务端任务状态与事件进度，异常时自动续传或收尾。 */
+async function checkStreamHealth() {
+  if (disposed || !streaming.value || watchdogInFlight) return
+  const current = handle
+  if (!current) return
+  watchdogInFlight = true
+  try {
+    const data = await conversationApi.get(props.id)
+    if (disposed || !streaming.value || handle !== current) return
+    const job = data.running_job
+    if (!job) {
+      serverEnded = true
+      current.abort()
+      return
+    }
+    if (!streamJobId && job.id) streamJobId = job.id
+    if (streamJobId && job.id !== streamJobId) {
+      streamJobId = job.id
+      streamJobChanged = true
+      streamStalled = true
+      current.abort()
+      return
+    }
+    const now = Date.now()
+    if (now - current.getLastActivityAt() >= STREAM_SILENCE_MS) {
+      streamStalled = true
+      current.abort()
+      return
+    }
+    const serverSeq = typeof job.event_seq === 'number' ? job.event_seq : 0
+    const clientSeq = parseEventSeq(current.getLastEventId())
+    if (serverSeq > clientSeq) {
+      if (lastServerAheadAt === 0 || clientSeq !== lastObservedClientSeq) {
+        lastServerAheadAt = now
+        lastObservedClientSeq = clientSeq
+      } else if (now - lastServerAheadAt >= STREAM_LAG_MS) {
+        streamStalled = true
+        current.abort()
+      }
+    } else {
+      lastServerAheadAt = 0
+      lastObservedClientSeq = clientSeq
+    }
+  } catch {
+    /* 网络暂时不通：下一次再看 */
+  } finally {
+    watchdogInFlight = false
+  }
+}
+
 function startWatchdog() {
   clearInterval(watchdogTimer)
-  watchdogTimer = window.setInterval(async () => {
-    if (disposed || !streaming.value) return
-    const current = handle
-    try {
-      const data = await conversationApi.get(props.id)
-      if (disposed || !streaming.value || handle !== current || data.running_job) return
-      serverEnded = true
-      current?.abort()
-    } catch {
-      /* 网络暂时不通：下一次再看 */
-    }
-  }, 6000)
+  watchdogTimer = window.setInterval(() => { void checkStreamHealth() }, 6000)
 }
 
 async function stop() {
@@ -773,7 +886,7 @@ async function resume() {
     selectedKey.value = assistant.key
     scrollToBottom(true)
     store.patchConversation(props.id, { running: true })
-    await receiveStream(assistant, (onEvent) => conversationApi.resume(props.id, onEvent), true)
+    await receiveStream(assistant, (onEvent, options) => conversationApi.resume(props.id, onEvent, options), true)
   } finally {
     startingResume.value = false
   }

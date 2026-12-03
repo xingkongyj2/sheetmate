@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { ArrowDownToLine, Check, ChevronRight, Download, Eye, Sheet, LoaderCircle, Pencil, Trash2, TriangleAlert, X } from '@lucide/vue'
+import { ArrowDownToLine, Check, ChevronRight, Eye, Sheet, LoaderCircle, Pencil, Trash2, TriangleAlert, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import { conversationApi, customerApi, fileApi, recipeApi, runApi, scriptApi } from '@/api'
 import { errorText } from '@/api/http'
 import type { FileInfo, FormulaInfo, OutputFileRule, PrivacyColumns, RecipeEditRequest, RecipeFlowData, RecipeJSON, ScriptFile, StepReport } from '@/api/types'
 import DataTable from '@/components/common/DataTable.vue'
+import OutputFolderCard, { type OutputFolderFile } from '@/components/common/OutputFolderCard.vue'
 import PrivacyStatusIcon from '@/components/chat/PrivacyStatusIcon.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import { duration, type StepState } from '@/composables/chatModel'
+import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD } from '@/composables/deliveryFiles'
 import { executionFileSize, executionTime } from '@/composables/executionPresentation'
 import { formatCount, privacyStatusShort, privacyStatusText } from '@/composables/privacyPresentation'
 import { usePrivacyStatus } from '@/composables/usePrivacyStatus'
@@ -186,19 +188,18 @@ async function saveRuleEdit() {
   }
 }
 
-// ---- 批量打包下载 ----
-const zipping = ref(false)
-async function downloadAllMatchedZip() {
-  if (zipping.value || matchedFiles.value.length <= 1) return
-  zipping.value = true
-  try {
-    const baseName = (props.context?.title || fileNode.value?.name || '输出结果').replace(/[\\/:*?"<>|]+/g, '_')
-    await fileApi.downloadZip(matchedFiles.value.map((f) => f.file_id), `${baseName}_全部${matchedFiles.value.length}个文件.zip`)
-  } catch (err) {
-    toast.error(errorText(err))
-  } finally {
-    zipping.value = false
-  }
+// ---- 文件夹汇聚与文件预览 ----
+const matchedIsFolder = computed(() => matchedFiles.value.length > OUTPUT_FOLDER_THRESHOLD)
+const matchedFolderName = computed(() =>
+  inferOutputFolderName(matchedFiles.value, fileNode.value?.name || props.context?.title || '输出文件夹'),
+)
+const matchedZipName = computed(() => {
+  const baseName = (props.context?.title || matchedFolderName.value || '输出结果').replace(/[\\/:*?"<>|]+/g, '_')
+  return `${baseName}_全部${matchedFiles.value.length}个文件.zip`
+})
+function previewByFolderItem(item: OutputFolderFile) {
+  const full = availableFiles.value.find((file) => file.file_id === item.file_id) ?? stepFiles.value.find((file) => file.file_id === item.file_id)
+  if (full) void preview(full)
 }
 const formulaDefinition = computed(() => {
   if (!step.value || recipeToolKind(step.value.tool) !== 'formula') return undefined
@@ -373,8 +374,8 @@ const matchedFiles = computed(() => {
 })
 /** 文件节点按文件分组渲染；没有匹配到文件但有字段时放一个空位，让「字段」这块仍能显示 */
 const fileGroups = computed<(FileInfo | null)[]>(() => (matchedFiles.value.length ? matchedFiles.value : fieldColumns.value.length ? [null] : []))
-// 文件的脱敏情况：只在看文件节点时才去取（每个文件只请求一次）
-const privacy = usePrivacyStatus(() => (fileNode.value ? matchedFiles.value.map((file) => file.file_id) : []))
+// 文件的脱敏情况：只在看少量文件节点时才预取（文件夹内文件展开后由文件夹组件懒加载）
+const privacy = usePrivacyStatus(() => (fileNode.value && !matchedIsFolder.value ? matchedFiles.value.map((file) => file.file_id) : []))
 // 脱敏明细（哪些列被保护、什么类型）：只给已经识别过的文件取，没识别过的文件取明细会触发识别，这里不做
 const privacyColumns = reactive<Record<string, PrivacyColumns>>({})
 const privacyLoading = new Set<string>()
@@ -575,7 +576,15 @@ function paramValue(value: unknown): string {
 
         <section v-if="stepFiles.length" class="fi-module" data-testid="step-files">
           <div class="fi-module-head"><h4>过程文件<small>{{ stepFiles.length }}</small></h4></div>
-          <div class="fi-card">
+          <OutputFolderCard
+            v-if="stepFiles.length > OUTPUT_FOLDER_THRESHOLD"
+            :name="inferOutputFolderName(stepFiles, '过程文件')"
+            :files="stepFiles"
+            variant="compact"
+            :opening-file-id="openingFile"
+            @preview="previewByFolderItem"
+          />
+          <div v-else class="fi-card">
             <ul class="fi-tiles">
               <li v-for="file in stepFiles" :key="file.file_id">
                 <span class="flex min-w-0 items-center gap-2"><Sheet class="size-4 shrink-0 text-faint" /><span class="fi-tile-name truncate" :title="file.filename">{{ file.filename }}</span></span>
@@ -715,28 +724,26 @@ function paramValue(value: unknown): string {
         <p v-if="!loadingFiles && !matchedFiles.length && !fileError && fileNode.mode !== 'dynamic'" class="py-6 text-center text-sm text-faint">{{ fileNode.direction === 'input' ? '还没有文件' : context?.running ? '流程完成后可在这里查看' : '还没有生成文件' }}</p>
         <div v-if="fileError" class="rounded-xl bg-error/5 p-3 text-xs leading-6 text-error" role="alert"><p>{{ fileError }}</p><button type="button" class="mt-1 font-medium underline underline-offset-4" @click="fileRetry++">重新加载</button></div>
 
-        <!-- 批量多文件交付（>5 个）：紧凑列表 + 一键打包 ZIP，避免长面板卡顿 -->
-        <section v-if="matchedFiles.length > 5" class="fi-module" data-testid="file-batch-list">
+        <!-- 批量多文件交付（>3 个）：以可打开文件夹展示 + 筛选 + 一键还原脱敏并打包 ZIP -->
+        <section v-if="matchedIsFolder" class="fi-module" data-testid="file-batch-list">
           <div class="fi-module-head">
             <h4>已生成文件<small>{{ matchedFiles.length }}</small></h4>
-            <button type="button" class="btn-ink h-7 gap-1 px-2.5 py-0 text-xs" :disabled="zipping" @click="downloadAllMatchedZip">
-              <LoaderCircle v-if="zipping" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载
-            </button>
           </div>
-          <div class="fi-card">
-            <ul class="fi-tiles max-h-[380px] overflow-y-auto">
-              <li v-for="file in matchedFiles" :key="file.file_id">
-                <span class="flex min-w-0 items-center gap-2"><Sheet class="size-4 shrink-0 text-faint" /><span class="fi-tile-name truncate" :title="file.filename">{{ file.filename }}</span></span>
-                <span class="fi-tile-tools">
-                  <button type="button" class="icon-btn size-7" :disabled="!!openingFile" title="查看文件" @click="preview(file)"><LoaderCircle v-if="openingFile === file.file_id" class="size-4 animate-spin" /><Eye v-else class="size-4" /></button>
-                  <a v-if="file.download_url" :href="file.download_url" class="icon-btn size-7" title="下载"><ArrowDownToLine class="size-4" /></a>
-                </span>
-              </li>
-            </ul>
-          </div>
+          <OutputFolderCard
+            :name="matchedFolderName"
+            :files="matchedFiles"
+            :zip-filename="matchedZipName"
+            variant="compact"
+            default-open
+            show-privacy
+            elevated-privacy
+            :conversation-id="context?.conversationId ?? undefined"
+            :opening-file-id="openingFile"
+            @preview="previewByFolderItem"
+          />
         </section>
 
-        <div v-for="(file, index) in (matchedFiles.length > 5 ? [] : fileGroups)" :key="file?.file_id ?? 'fields'" class="fi-file">
+        <div v-for="(file, index) in (matchedIsFolder ? [] : fileGroups)" :key="file?.file_id ?? 'fields'" class="fi-file">
           <p v-if="file && matchedFiles.length > 1" class="fi-file-name" :title="file.filename">{{ file.filename }}</p>
           <template v-if="file">
             <section class="fi-module" data-testid="file-info">

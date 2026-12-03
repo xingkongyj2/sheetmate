@@ -104,7 +104,8 @@ def prepare_delivery_files(
 def register_delivery_files(db: Session, run: Run, artifacts: list[dict[str, Any]], *, user_id: int | None,
                             delivery_status: str = "final",
                             sheet_cache: dict[str, list[Any]] | None = None,
-                            prepared: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+                            prepared: list[dict[str, Any]] | None = None,
+                            batch_label: str | None = None) -> list[dict[str, Any]]:
     """把正式交付复制到独立输出件，保留内部文件供后续步骤或断点重跑使用。
 
     每个交付文件只解析一次：登记画像时读到的工作表交给调用方的 sheet_cache（键为源文件路径），
@@ -128,7 +129,7 @@ def register_delivery_files(db: Session, run: Run, artifacts: list[dict[str, Any
                 db, path=path, filename=item["name"], customer_id=run.customer_id,
                 conversation_id=run.conversation_id, run_id=run.id, user_id=user_id,
                 delivery_status=delivery_status, sheets=sheets, occupied=occupied,
-                profile=item["profile"],
+                profile=item["profile"], batch_label=batch_label if len(items) > 1 else None,
             )
             if sheets is not None and sheet_cache is not None:
                 sheet_cache[str(item["source_path"])] = sheets

@@ -36,10 +36,35 @@ function onShortcut(event: KeyboardEvent) {
   }
 }
 const isAdmin = computed(() => auth.user?.role === 'admin')
+const adminHref = computed(() => router.resolve({ name: 'admin-overview' }).href)
+const showcaseHref = computed(() => router.resolve({ name: 'showcase' }).href)
 
 const username = computed(() => auth.user?.display_name || auth.user?.account || '')
 const avatarKey = computed(() => auth.user?.account || auth.user?.display_name || '')
 const avatar = computed(() => auth.user?.avatar || '')
+
+let closeMenuTimer: number | null = null
+
+function clearCloseMenuTimer() {
+  if (closeMenuTimer !== null) {
+    window.clearTimeout(closeMenuTimer)
+    closeMenuTimer = null
+  }
+}
+
+function toggleMenu() {
+  clearCloseMenuTimer()
+  menuOpen.value = !menuOpen.value
+}
+
+// 延后到浏览器完成新标签页导航后再关闭菜单，避免 v-if 提前卸载 <a>
+function closeMenuAfterOpen() {
+  clearCloseMenuTimer()
+  closeMenuTimer = window.setTimeout(() => {
+    menuOpen.value = false
+    closeMenuTimer = null
+  }, 0)
+}
 
 function collapseOnNarrowScreen(event: MediaQueryListEvent) {
   if (event.matches) collapsed.value = true
@@ -47,7 +72,10 @@ function collapseOnNarrowScreen(event: MediaQueryListEvent) {
 
 // 账号菜单：点外面或按 Esc 关闭
 function closeMenu(event: Event) {
-  if (event instanceof KeyboardEvent ? event.key === 'Escape' : !accountBox.value?.contains(event.target as Node)) menuOpen.value = false
+  if (event instanceof KeyboardEvent ? event.key === 'Escape' : !accountBox.value?.contains(event.target as Node)) {
+    clearCloseMenuTimer()
+    menuOpen.value = false
+  }
 }
 
 onMounted(() => {
@@ -57,6 +85,7 @@ onMounted(() => {
   window.addEventListener('keydown', closeMenu)
 })
 onBeforeUnmount(() => {
+  clearCloseMenuTimer()
   narrowScreen.removeEventListener('change', collapseOnNarrowScreen)
   window.removeEventListener('keydown', onShortcut)
   window.removeEventListener('pointerdown', closeMenu)
@@ -138,7 +167,7 @@ async function logout() {
           aria-label="账号菜单"
           aria-haspopup="menu"
           :aria-expanded="menuOpen"
-          @click="menuOpen = !menuOpen"
+          @click="toggleMenu"
         >
           <UserAvatar :seed="avatarKey" :src="avatar" class="size-6" />
           <span v-if="!collapsed" class="min-w-0 flex-1 truncate text-sm text-ink">{{ username }}</span>
@@ -149,12 +178,12 @@ async function logout() {
         class="absolute bottom-12 left-3 z-30 w-52 animate-pop rounded-2xl border border-line bg-white p-1.5 shadow-xl"
         role="menu"
       >
-        <RouterLink v-if="isAdmin" :to="{ name: 'admin-overview' }" target="_blank" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="menuOpen = false">
+        <a v-if="isAdmin" :href="adminHref" target="_blank" rel="noopener noreferrer" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="closeMenuAfterOpen">
           <AdminCenterIcon class="size-4" />管理中心
-        </RouterLink>
-        <RouterLink :to="{ name: 'showcase' }" target="_blank" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="menuOpen = false">
+        </a>
+        <a :href="showcaseHref" target="_blank" rel="noopener noreferrer" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="closeMenuAfterOpen">
           <ProductShowcaseIcon class="size-4" />产品展示
-        </RouterLink>
+        </a>
         <button role="menuitem" class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm text-error hover:bg-error/5" @click="logout">
           <LogOut class="size-4" />退出登录
         </button>

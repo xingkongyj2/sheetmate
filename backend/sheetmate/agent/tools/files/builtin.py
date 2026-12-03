@@ -14,7 +14,10 @@ from sheetmate.agent.tools.presentation import (
 
 
 def _tool_list_files(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
-    files = ctx.host.list_files()
+    files = [
+        f for f in ctx.host.list_files()
+        if not f.get("intermediate") and f.get("delivery_status") not in {"intermediate", "superseded"}
+    ]
     if not files:
         return ToolResult("没有可加载的文件。", summary="没有文件", public_details=[public_detail_section("查看结果", ["当前可访问范围没有文件。"])])
     lines = [

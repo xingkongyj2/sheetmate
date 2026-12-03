@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -14,7 +15,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import openpyxl
-from sqlalchemy import and_, event, func, or_, select
+from sqlalchemy import and_, delete, event, func, or_, select
 from sqlalchemy.orm import Session
 
 from sheetmate.core.config.settings import settings
@@ -25,6 +26,8 @@ from sheetmate.db.models import (
     FileCustomer,
     FileRecipe,
     FileRecord,
+    PrivacyColumnChoice,
+    PrivacyFile,
     RecipeRecord,
     Run,
     User,
@@ -158,20 +161,33 @@ def _is_run_scoped(db: Session, run_id: str | None) -> bool:
 
 def occupied_filenames(db: Session, *, customer_id: str | None = None,
                        conversation_id: str | None = None, user_id: int | None = None,
-                       exclude_file_id: str | None = None, only_kind: str | None = None,
+                       exclude_file_id: str | None = None, exclude_file_ids: set[str] | None = None,
+                       only_kind: str | None = None,
                        run_id: str | None = None, intermediate: bool = False) -> set[str]:
     """查询当前查重范围内已被占用的文件名集合（小写），供批量登记复用避免 O(N^2) 查询。"""
     db.flush()
+    excluded = set(exclude_file_ids or ())
+    if exclude_file_id:
+        excluded.add(exclude_file_id)
     if run_id and _is_run_scoped(db, run_id):
         parts = [FileRecord.run_id == run_id, current_file_condition()]
         if not intermediate:
             parts.append(func.coalesce(FileRecord.profile["intermediate"].as_boolean(), False).is_(False))
-        if exclude_file_id:
-            parts.append(FileRecord.id != exclude_file_id)
+            parts.append(func.coalesce(FileRecord.profile["delivery_status"].as_string(), "") != "intermediate")
+        if excluded:
+            parts.append(FileRecord.id.not_in(excluded))
         condition = and_(*parts)
     else:
         condition = _visible_condition(db, customer_id=customer_id, conversation_id=conversation_id, user_id=user_id,
                                        exclude_file_id=exclude_file_id)
+        if excluded:
+            condition = and_(condition, FileRecord.id.not_in(excluded))
+        if not intermediate and only_kind == "output":
+            condition = and_(
+                condition,
+                func.coalesce(FileRecord.profile["intermediate"].as_boolean(), False).is_(False),
+                func.coalesce(FileRecord.profile["delivery_status"].as_string(), "") != "intermediate",
+            )
     if only_kind:
         condition = and_(condition, FileRecord.kind == only_kind)
     return {item.casefold() for item in db.scalars(select(FileRecord.filename).where(condition))}
@@ -268,7 +284,7 @@ def save_upload(
 def register_output(db: Session, *, path: Path, filename: str, customer_id: str | None, conversation_id: str | None,
                     run_id: str | None, user_id: int | None, delivery_status: str = "final",
                     sheets: list[SheetData] | None = None, occupied: set[str] | None = None,
-                    profile: dict[str, Any] | None = None) -> FileRecord:
+                    profile: dict[str, Any] | None = None, batch_label: str | None = None) -> FileRecord:
     """登记系统生成的结果文件。sheets 或 profile 为调用方在事务外预解析的结果时可避免重复解析与长时间占用数据库写锁。
 
     结果文件和上传的文件一样，存下来的一直是令牌版（AI 和工具处理的就是令牌版数据）：这里不还原，
@@ -283,6 +299,8 @@ def register_output(db: Session, *, path: Path, filename: str, customer_id: str 
     profile["original_filename"] = filename
     profile["delivery_status"] = delivery_status
     profile["intermediate"] = delivery_status == "intermediate"
+    if batch_label and batch_label.strip():
+        profile["batch_label"] = batch_label.strip()[:80]
     # 交付文件只在交付文件之间查重：和输入同名（比如在空白模板副本上填好的结果）不加序号；
     # 独立空间的单次流程执行仅在本次执行内查重，不与客户/聊天的文件区互相加（1）。
     name = unique_filename(db, filename, customer_id=customer_id, conversation_id=conversation_id, user_id=user_id,
@@ -390,6 +408,7 @@ def file_dict(record: FileRecord) -> dict[str, Any]:
         } else None,
         "archive": is_archive,
         **({"entry_count": profile.get("entry_count")} if profile.get("entry_count") is not None else {}),
+        **({"batch_label": profile.get("batch_label")} if profile.get("batch_label") else {}),
         "intermediate": bool(profile.get("intermediate")),
         "delivery_status": profile.get("delivery_status"),
         "superseded_by_file_ids": profile.get("superseded_by_file_ids", []),
@@ -398,20 +417,182 @@ def file_dict(record: FileRecord) -> dict[str, Any]:
     }
 
 
+def _recipe_referenced_file_ids(db: Session, file_ids: set[str]) -> set[str]:
+    """检查哪些文件 ID 仍被已保存流程（FileRecipe 或 recipe.body）引用，清理中间文件时绝不误删。"""
+    if not file_ids:
+        return set()
+    referenced = set(db.scalars(select(FileRecipe.file_id).where(
+        FileRecipe.file_id.in_(file_ids), FileRecipe.excluded.is_(False),
+    )))
+    remaining = file_ids - referenced
+    if not remaining:
+        return referenced
+    for body in db.scalars(select(RecipeRecord.body)):
+        if not body:
+            continue
+        text = json.dumps(body, ensure_ascii=False)
+        for fid in list(remaining):
+            if fid in text:
+                referenced.add(fid)
+                remaining.discard(fid)
+        if not remaining:
+            break
+    return referenced
+
+
+def purge_output_files(db: Session, records: list[FileRecord], *,
+                       keep_records_superseded: bool = False,
+                       superseded_by: list[str] | None = None,
+                       summary: str = "") -> list[str]:
+    """物理清理未被正式交付或已被替代的中间/旧版输出文件，释放磁盘空间与名称占用。
+
+    - 仅作用于 kind='output' 且未被已保存流程引用的文件，绝不触碰 input / expected；
+    - keep_records_superseded=False（本轮未入选的中间候选 / 失败尝试 / 孤儿候选）：直接删除文件记录与磁盘文件；
+    - keep_records_superseded=True（已被新结果替代的旧交付）：保留轻量 superseded 标记记录供历史消息隐藏旧卡片，
+      同时解除客户/会话列表引用并删除磁盘文件与脱敏缓存。
+    """
+    unique = {record.id: record for record in records if record is not None and record.kind == "output"}
+    if not unique:
+        return []
+    referenced = _recipe_referenced_file_ids(db, set(unique))
+    purgeable = [record for fid, record in unique.items() if fid not in referenced]
+    kept = [record for fid, record in unique.items() if fid in referenced]
+    for record in kept:
+        if keep_records_superseded:
+            record.profile = {**(record.profile or {}), "delivery_status": "superseded", "intermediate": True,
+                              **({"superseded_by_file_ids": list(superseded_by)} if superseded_by is not None else {})}
+        else:
+            record.profile = {**(record.profile or {}), "delivery_status": "intermediate", "intermediate": True,
+                              **({"delivery_summary": summary[:1000]} if summary else {})}
+    if not purgeable:
+        return []
+    purgeable_ids = {record.id for record in purgeable}
+    affected_run_ids = {record.run_id for record in purgeable if record.run_id}
+    run_conditions = [Run.output_file_id.in_(purgeable_ids)]
+    if affected_run_ids:
+        run_conditions.append(Run.id.in_(affected_run_ids))
+    status_tag = "superseded" if keep_records_superseded else "intermediate"
+    for run in db.scalars(select(Run).where(or_(*run_conditions))):
+        if run.output_file_id in purgeable_ids:
+            run.output_file_id = None
+        validation = dict(run.validation or {})
+        changed_validation = False
+        for key in ("outputs", "files"):
+            items = validation.get(key)
+            if not isinstance(items, list):
+                continue
+            updated_items = []
+            list_changed = False
+            for item in items:
+                if isinstance(item, dict) and item.get("file_id") in purgeable_ids:
+                    cleaned = {k: v for k, v in item.items() if k != "download_url"}
+                    cleaned.update({"intermediate": True, "delivery_status": status_tag, "purged": True})
+                    updated_items.append(cleaned)
+                    list_changed = True
+                else:
+                    updated_items.append(item)
+            if list_changed:
+                validation[key] = updated_items
+                changed_validation = True
+        if changed_validation:
+            run.validation = validation
+
+    db.execute(delete(FileCustomer).where(FileCustomer.file_id.in_(purgeable_ids)))
+    db.execute(delete(FileConversation).where(FileConversation.file_id.in_(purgeable_ids)))
+    db.execute(delete(FileRecipe).where(FileRecipe.file_id.in_(purgeable_ids)))
+    db.execute(delete(PrivacyFile).where(PrivacyFile.file_id.in_(purgeable_ids)))
+    db.execute(delete(PrivacyColumnChoice).where(PrivacyColumnChoice.file_id.in_(purgeable_ids)))
+
+    paths_to_check = {record.stored_path for record in purgeable if record.stored_path}
+    if keep_records_superseded:
+        for record in purgeable:
+            record.customer_id = None
+            record.profile = {**(record.profile or {}), "delivery_status": "superseded", "intermediate": True,
+                              "purged": True,
+                              **({"superseded_by_file_ids": list(superseded_by)} if superseded_by is not None else {})}
+        db.flush()
+        for path in paths_to_check:
+            still_used = db.scalar(select(FileRecord.id).where(
+                FileRecord.stored_path == path, FileRecord.id.not_in(purgeable_ids),
+            ).limit(1))
+            if still_used is None:
+                db.info.setdefault("deleted_file_paths", set()).add(path)
+    else:
+        for record in purgeable:
+            db.delete(record)
+        db.flush()
+        for path in paths_to_check:
+            if db.scalar(select(FileRecord.id).where(FileRecord.stored_path == path).limit(1)) is None:
+                db.info.setdefault("deleted_file_paths", set()).add(path)
+    return list(purgeable_ids)
+
+
+def purge_superseded_turn_candidates(db: Session, *, conversation_id: str, candidate_ids: set[str],
+                                     incoming_names: list[str]) -> list[str]:
+    """同一轮对话重试重新生成同名输出时，立即清理被覆盖的旧候选，避免重试过程堆积上百个中间文件与（1）（2）重名后缀。"""
+    incoming = {safe_filename(name).casefold() for name in incoming_names if isinstance(name, str) and name.strip()}
+    if not candidate_ids or not incoming:
+        return []
+    records = [
+        record for record in db.scalars(select(FileRecord).where(
+            FileRecord.id.in_(candidate_ids),
+            FileRecord.conversation_id == conversation_id,
+            FileRecord.kind == "output",
+        ))
+        if (record.profile or {}).get("delivery_status") == "candidate"
+    ]
+    if not records:
+        return []
+    groups: dict[str, list[FileRecord]] = {}
+    for record in records:
+        groups.setdefault(record.run_id or record.id, []).append(record)
+    to_purge: list[FileRecord] = []
+    for group in groups.values():
+        matched = [
+            record for record in group
+            if safe_filename((record.profile or {}).get("original_filename") or record.filename).casefold() in incoming
+        ]
+        if not matched:
+            continue
+        # 同一批次超过一半文件被重新生成时，视为整批重试，整体清理该旧尝试（含上次多余的错误文件名）。
+        if len(matched) * 2 >= len(group):
+            to_purge.extend(group)
+        else:
+            to_purge.extend(matched)
+    return purge_output_files(db, to_purge, keep_records_superseded=False)
+
+
+def cleanup_orphan_candidates(db: Session, *, protected_file_ids: set[str] | None = None) -> list[str]:
+    """清理异常中断或历史残留的未核验候选输出（delivery_status=candidate），跳过仍在恢复检查点中的文件。"""
+    stmt = select(FileRecord).where(
+        FileRecord.kind == "output",
+        func.coalesce(FileRecord.profile["delivery_status"].as_string(), "") == "candidate",
+    )
+    if protected_file_ids:
+        stmt = stmt.where(FileRecord.id.not_in(protected_file_ids))
+    orphans = list(db.scalars(stmt))
+    return purge_output_files(db, orphans, keep_records_superseded=False)
+
+
 def finalize_delivery(db: Session, *, conversation_id: str, candidate_file_ids: list[str],
                       final_file_ids: list[str], summary: str,
                       replace_file_ids: list[str] | None = None) -> list[str]:
-    """确认交付后替换指定旧结果；独立文件和执行记录保留供历史追溯。"""
+    """确认交付后清理未入选的中间候选并替换指定旧结果；正式交付自动恢复标准文件名。"""
     candidates: dict[str, FileRecord] = {}
     finals = list(dict.fromkeys(final_file_ids))
+    final_set = set(finals)
     replacements = list(dict.fromkeys(replace_file_ids or []))
-    if not set(finals) <= set(candidate_file_ids) or (replacements and not finals):
+    if not final_set <= set(candidate_file_ids) or (replacements and not finals):
         raise ServiceError("尚未确认新的正式结果，不能替换已有文件。")
     for file_id in dict.fromkeys(candidate_file_ids):
         record = db.get(FileRecord, file_id)
-        if record is None or record.kind != "output" or record.conversation_id != conversation_id:
+        if record is None:
+            if file_id in final_set:
+                raise ServiceError("无法确认本轮生成文件的归属，尚未交付结果。")
+            continue  # 本轮重试阶段已自动清理的旧候选
+        if record.kind != "output" or record.conversation_id != conversation_id:
             raise ServiceError("无法确认本轮生成文件的归属，尚未交付结果。")
-        if file_id in finals and not Path(record.stored_path).is_file():
+        if file_id in final_set and not Path(record.stored_path).is_file():
             raise ServiceError("新的正式结果文件不存在，不能替换已有文件。")
         candidates[file_id] = record
     conversation = db.get(Conversation, conversation_id) if replacements else None
@@ -429,20 +610,29 @@ def finalize_delivery(db: Session, *, conversation_id: str, candidate_file_ids: 
     retired = [record for record in replacements_to_check
                if _replacement_visible_to_all_references(db, record, [candidates[file_id] for file_id in finals])]
     # 所有归属与文件状态检查通过后再修改，避免某一目标无效时部分退休。
-    for file_id, record in candidates.items():
-        record.profile = {**(record.profile or {}), "delivery_status": "final" if file_id in finals else "intermediate",
-                          "intermediate": file_id not in finals, "delivery_summary": summary[:1000]}
-    for record in retired:
-        record.profile = {**(record.profile or {}), "delivery_status": "superseded", "intermediate": True,
-                          "superseded_by_file_ids": finals}
+    rejected = [record for file_id, record in candidates.items() if file_id not in final_set]
+    purged_rejected = purge_output_files(db, rejected, keep_records_superseded=False, summary=summary)
+    for file_id in finals:
+        record = candidates[file_id]
+        record.profile = {**(record.profile or {}), "delivery_status": "final",
+                          "intermediate": False, "delivery_summary": summary[:1000]}
     if retired:
-        # 旧结果退出名称占用后恢复工具声明的文件名；输入原件及其他独立结果仍参与避重。
+        purge_output_files(db, retired, keep_records_superseded=True, superseded_by=finals)
+    if finals and (purged_rejected or retired):
+        # 中间候选或旧结果退出名称占用后恢复工具声明的标准文件名；使用共享 occupied 集合避免 O(N^2) 查询。
         db.flush()
+        first = candidates[finals[0]]
+        occupied = occupied_filenames(
+            db, customer_id=first.customer_id, conversation_id=conversation_id, user_id=first.created_by,
+            exclude_file_ids=final_set, only_kind="output", intermediate=False,
+        )
         for file_id in finals:
             record = candidates[file_id]
-            record.filename = unique_filename(db, (record.profile or {}).get("original_filename") or record.filename,
+            record.filename = unique_filename(
+                db, (record.profile or {}).get("original_filename") or record.filename,
                 customer_id=record.customer_id, conversation_id=conversation_id, user_id=record.created_by,
-                exclude_file_id=record.id)
+                exclude_file_id=record.id, only_kind="output", intermediate=False, occupied=occupied,
+            )
     return [record.id for record in retired]
 
 
@@ -784,6 +974,49 @@ def remove_from_workspace(db: Session, record: FileRecord, user: User, conversat
     return remove_from_conversation(db, record, user, conversation_id)
 
 
+def batch_remove_files(db: Session, user: User, file_ids: list[str], *,
+                       customer_id: str | None = None, conversation_id: str | None = None,
+                       recipe_id: str | None = None) -> dict[str, int]:
+    """批量移除多个文件（如整文件夹删除）：先统一校验权限，再逐个解除归属并回收无引用原件。"""
+    ids = list(dict.fromkeys(fid.strip() for fid in file_ids if isinstance(fid, str) and fid.strip()))
+    if not ids:
+        raise ServiceError("请至少选择一个文件")
+    if len(ids) > 1000:
+        raise ServiceError("单次批量删除最多支持 1000 个文件")
+    if customer_id and conversation_id:
+        raise ServiceError("请指定客户或会话中的一个删除范围")
+    records: list[FileRecord] = []
+    for fid in ids:
+        record = db.get(FileRecord, fid)
+        if record is None:
+            continue
+        if not can_access_file(db, user, record):
+            raise Forbidden("你没有权限访问这个文件")
+        records.append(record)
+    removed = 0
+    deleted = 0
+    for record in records:
+        scope = customer_id or record.customer_id
+        if recipe_id:
+            if not scope or conversation_id:
+                raise ServiceError("流程文件需要指定客户")
+            was_deleted = remove_from_recipe(db, record, user, scope, recipe_id)
+        elif conversation_id:
+            was_deleted = remove_from_workspace(db, record, user, conversation_id)
+        elif scope:
+            was_deleted = remove_from_customer(db, record, user, scope)
+        elif record.conversation_id:
+            was_deleted = remove_from_conversation(db, record, user, record.conversation_id)
+        else:
+            was_deleted = delete_if_unowned(db, record)
+            if not was_deleted:
+                raise ServiceError("文件仍被会话使用，请在所属会话中管理")
+        removed += 1
+        if was_deleted:
+            deleted += 1
+    return {"removed": removed, "deleted": deleted}
+
+
 def preview(record: FileRecord, sheet: str | None = None, offset: int = 0, limit: int = 50, *, path: Path | None = None) -> dict[str, Any]:
     source = path or Path(record.stored_path)
     if source.suffix.lower() in IMAGE_SUFFIXES:
@@ -923,9 +1156,9 @@ _PRECOMPRESSED_SUFFIXES = {".xlsx", ".xlsm", ".zip", ".png", ".jpg", ".jpeg", ".
 
 
 def build_download_zip(entries: list[tuple[str, str, Path]]) -> Path:
-    """将多个结果文件打包为临时 zip（逐个先按脱敏规则还原真实内容），供批量下载。"""
+    """将多个结果文件打包为临时 zip（逐个先按脱敏规则还原真实内容与文件名），供批量下载。"""
     import secrets
-    from sheetmate.services.privacy.workspace import restored_download
+    from sheetmate.services.privacy.workspace import restored_download, restored_filename
 
     folder = settings.data_dir / "privacy" / "downloads"
     folder.mkdir(parents=True, exist_ok=True)
@@ -934,7 +1167,7 @@ def build_download_zip(entries: list[tuple[str, str, Path]]) -> Path:
     try:
         with zipfile.ZipFile(archive_path, "w") as archive:
             for file_id, filename, stored_path in entries:
-                safe_name = safe_filename(filename)
+                safe_name = safe_filename(restored_filename(filename))
                 arcname = safe_name
                 if arcname.casefold() in used:
                     suffix = Path(safe_name).suffix

@@ -346,8 +346,8 @@ def infer_script_output_declaration(
         else:
             dynamic.append(item)
 
-    # 若脚本没有解析出字面量（或把很多动态文件拼进列表），按数量与循环信号兜底归类
-    if not dynamic and len(fixed) > 5 and has_file_loop:
+    # 若脚本没有解析出字面量（或把很多动态文件拼进列表），按数量与循环信号兜底归类（>3 个即视为多文件动态输出）
+    if not dynamic and len(fixed) > 3 and has_file_loop:
         dynamic, fixed = fixed, []
 
     rules: list[dict[str, Any]] = []

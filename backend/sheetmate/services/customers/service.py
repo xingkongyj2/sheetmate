@@ -140,12 +140,12 @@ def delete_customer(db: Session, customer: Customer) -> None:
 
 
 def _is_delivered_output(record: FileRecord) -> bool:
-    """与前端 isDeliveredOutput 一致：排除过程中间文件与已被替换的旧结果。"""
+    """与前端 isDeliveredOutput 一致：排除未确认候选、过程中间文件与已被替换的旧结果。"""
     profile = record.profile or {}
     return (
         not profile.get("intermediate")
         and profile.get("step_id") is None
-        and profile.get("delivery_status") not in {"intermediate", "superseded"}
+        and profile.get("delivery_status") not in {"candidate", "intermediate", "superseded"}
     )
 
 
@@ -256,7 +256,7 @@ def detail(db: Session, customer: Customer, *, user: User | None = None) -> dict
         "summary_updated_at": primary["summary_updated_at"] if primary else customer.summary_updated_at.isoformat() if customer.summary_updated_at else None,
         "output_count": int(output_count),
         "files": [file_service.file_dict(f) for f in files if f.kind != "output"],
-        "outputs": [file_service.file_dict(f) for f in files if f.kind == "output"],
+        "outputs": [file_service.file_dict(f) for f in delivered_outputs],
         "recipes": recipes,
         "memories": memory_service.customer_visible_memories(db, customer.id, recipe_id=primary_id),
         "field_mapping": memory_service.field_mapping_for(db, customer.id, recipe_id=primary_id),

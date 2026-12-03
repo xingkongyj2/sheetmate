@@ -68,6 +68,9 @@ def sse_response(
     after_id = last_event_id if isinstance(last_event_id, int) else parse_last_event_id(last_event_id)
 
     async def stream() -> AsyncIterator[str]:
+        if heartbeat_seconds is not None and heartbeat_seconds > 0:
+            # 建连后立即写出一条心跳注释，促使服务端与代理立刻下发响应头并确认连接可用。
+            yield ": ping\n\n"
         async for seq, event in job.events_with_ids(
             snapshot=snapshot, after_id=after_id, heartbeat_seconds=heartbeat_seconds,
         ):
@@ -78,4 +81,4 @@ def sse_response(
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(stream(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})

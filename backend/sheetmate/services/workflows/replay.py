@@ -357,6 +357,7 @@ async def _finish(job: Job, user_id: int, runner: RecipeRunner, out_path: Path, 
                 file_infos.append(file_service.file_dict(record))
             report["files"] = run_service.register_delivery_files(
                 db, run, script_files, user_id=user_id, prepared=prepared_script_files,
+                batch_label=runner.recipe.name if len(script_files) > 1 else None,
             )
             file_infos.extend(report["files"])
             report["files"] = file_infos
