@@ -28,6 +28,10 @@ from sheetmate.core.errors import ServiceError
 
 logger = logging.getLogger(__name__)
 
+# 单次脚本交付超过该数量的文件（如 1 拆上百个子卡）时，不再把每个子文件自动载入 DuckDB 工作区，
+# 避免批量表写入、表事件与元数据膨胀；所有文件仍正常登记、可预览下载，需要分析时可按需 load_file。
+AUTO_LOAD_OUTPUT_FILE_LIMIT = 10
+
 
 def _scoped(db, host, record) -> bool:
     if isinstance(record, FileRecord):
@@ -54,6 +58,7 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
         tables[name] = host.ws.df(name)
         if info.file_id:
             input_file_ids.append(info.file_id)
+    pending_inputs: list[tuple[str, str, Path]] = []
     with session_scope() as db:
         for alias, file_id in input_files.items():
             if not alias.strip() or len(alias) > 100:
@@ -62,9 +67,7 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
             if not _scoped(db, host, record):
                 raise ServiceError("这个文件不属于当前客户或会话")
             file_service.retain_for_conversation(db, record, host.conversation_id)
-            from sheetmate.services.privacy.masked_files import masked_path
-
-            source_files[alias] = masked_path(record.id, Path(record.stored_path))   # 脚本读到的是令牌版副本
+            pending_inputs.append((alias, record.id, Path(record.stored_path)))
             input_file_ids.append(file_id)
         source_params: dict[str, Any] = {"code": code, "description": description,
                                        "input_tables": input_tables, "input_files": input_files}
@@ -82,6 +85,11 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
         run.steps = [{"tool": "run_python_script", "label": script["script_title"], "params": params}]
         run.tool_sequence = "run_python_script"
         run_id = run.id
+    if pending_inputs:
+        from sheetmate.services.privacy.masked_files import masked_path
+
+        for alias, record_id, stored_path in pending_inputs:
+            source_files[alias] = masked_path(record_id, stored_path)   # 脱敏副本在事务外生成，避免长时间占用数据库写锁
     report: dict[str, Any] = {"run_id": run_id, **script, "ok": False, "status": "failed", "error": "", "files": [],
                               "table_names": [], "tables": [], "internal_tables": [], "warnings": [], "checks": [], "result": {}, "stdout": "", "stderr": ""}
     committed_paths: list[Path] = []
@@ -99,63 +107,100 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
             if cancel_event.is_set():
                 report.update(ok=False, status="cancelled", error="用户已停止脚本")
             if report["ok"]:
+                delivery_status = "candidate" if host.defer_delivery else "final"
+                bulk_output = len(outcome.output_files) > AUTO_LOAD_OUTPUT_FILE_LIMIT
+                # 先在数据库事务外完成磁盘拷贝与文件画像解析，避免 100+ 文件解析期间持续占用 SQLite 写锁与连接。
+                staged_outputs: list[tuple[Path, str, Path, bool, Any, dict[str, Any]]] = []
+                for output in outcome.output_files:
+                    if cancel_event.is_set():
+                        raise InterruptedError("用户已停止脚本")
+                    name = file_service.safe_filename(output.name)
+                    path = run_service.output_path_for(
+                        run_id, f"{uuid4().hex[:8]}_{name}",
+                        customer_id=host.customer_id, conversation_id=host.conversation_id,
+                    )
+                    # 只创建新文件，禁止覆盖旧结果或任何输入件。
+                    with output.open("rb") as source, path.open("xb") as destination:
+                        committed_paths.append(path)
+                        shutil.copyfileobj(source, destination)
+                    is_archive = output.suffix.lower() == ".zip"
+                    sheets = None
+                    if not is_archive and not bulk_output:
+                        try:
+                            sheets = file_service.read_file_sheets(path)
+                        except ReadError:
+                            sheets = None
+                    try:
+                        prepared_profile = file_service.profile_file(path, sheets=sheets)
+                    except ReadError:
+                        prepared_profile = {}
+                    staged_outputs.append((output, name, path, is_archive, sheets, prepared_profile))
+                if cancel_event.is_set():
+                    raise InterruptedError("用户已停止脚本")
+                registered_records: list[tuple[Path, str, bool, Any, Any]] = []
                 with session_scope() as db:
                     run = db.get(Run, run_id)
                     assert run is not None
-                    for output in outcome.output_files:
-                        if cancel_event.is_set():
-                            raise InterruptedError("用户已停止脚本")
-                        name = file_service.safe_filename(output.name)
-                        path = run_service.output_path(run, f"{uuid4().hex[:8]}_{name}")
-                        # 只创建新文件，禁止覆盖旧结果或任何输入件。
-                        with output.open("rb") as source, path.open("xb") as destination:
-                            committed_paths.append(path)
-                            shutil.copyfileobj(source, destination)
-                        record = file_service.register_output(db, path=path, filename=name, customer_id=host.customer_id,
-                                                              conversation_id=host.conversation_id, run_id=run_id, user_id=host.user_id,
-                                                              delivery_status="candidate" if host.defer_delivery else "final")
+                    occupied = file_service.occupied_filenames(
+                        db, customer_id=host.customer_id, conversation_id=host.conversation_id,
+                        user_id=host.user_id, only_kind="output", run_id=run_id,
+                        intermediate=delivery_status == "intermediate",
+                    )
+                    for output, name, path, is_archive, sheets, prepared_profile in staged_outputs:
+                        record = file_service.register_output(
+                            db, path=path, filename=name, customer_id=host.customer_id,
+                            conversation_id=host.conversation_id, run_id=run_id, user_id=host.user_id,
+                            delivery_status=delivery_status, sheets=sheets, occupied=occupied,
+                            profile=prepared_profile,
+                        )
                         report["files"].append({**file_service.file_dict(record), "script_run_id": run_id})
                         report["files"][-1]["ref"] = f"脚本_{run_id}/{output.name}"
-                        try:
-                            loaded = file_service.load_into_workspace(host.ws, record, protect=True)
-                            for info in loaded:
-                                created_tables.append(info.name)
-                                host.ws.update_meta(info.name, created_by="run_python_script",
-                                                    description=f"Python 脚本结果，run_id={run_id}")
-                                file_tables[info.name] = {"ref": f"脚本_{run_id}/{output.name}", "sheet": info.sheet, "header": info.header}
-                        except ReadError:
-                            report["warnings"].append(f"「{name}」没有可供数据分析的非空表，文件仍可下载。")
-                    for label, df in outcome.result_tables.items():
-                        name = host.ws.unique_name(sanitize_table_name(str(label)))
-                        host.ws.put_dataframe(name, df, label=str(label), source="computed", role="derived",
-                                              created_by="run_python_script", description=f"Python 脚本结果，run_id={run_id}")
-                        output_tables[str(label)] = name
-                        if label in outcome.display_tables:
-                            created_tables.append(name)
-                        else:
-                            # 分析工作区在本轮结束时清理；中间表另存运行快照，供执行明细查看，
-                            # 不产生 table 事件，也不把调试数据当作正式交付结果。
-                            saved_internal_tables = True
-                            diagnostics = run_service.run_workspaces.get(run_id)
-                            diagnostics.put_dataframe(
-                                name, df, label=str(label), source="computed", role="derived",
-                                created_by="run_python_script", description=f"Python 脚本中间数据，run_id={run_id}",
-                            )
-                            report["internal_tables"].append({"name": name, "rows": len(df),
-                                                              "columns": [str(column) for column in df.columns], "run_id": run_id})
-                    if cancel_event.is_set():
-                        raise InterruptedError("用户已停止脚本")
-                    report["table_names"] = created_tables
-                    report["tables"] = [{"name": name, "rows": host.ws.require(name).rows,
-                                         "columns": host.ws.require(name).column_names} for name in created_tables]
-                    if not outcome.checks:
-                        report["warnings"].append("脚本执行成功，尚未声明业务校验；请继续核对用户要求，不将无异常视为全部达标。")
-                    if not report["files"] and not report["table_names"] and not report["internal_tables"] and not outcome.result and not outcome.stdout:
-                        report["warnings"].append("脚本没有返回文件、数据表或结果摘要，仍需完成用户目标。")
-                    if not report["files"]:
-                        report["warnings"].append("本次未声明交付文件；如需交付，将最终文件列入 deliver_files，临时测试文件不要列入。")
-                    # 文件登记和全部表元信息准备好后再提交；失败不留下可下载的半成品。
+                        registered_records.append((output, name, is_archive, sheets, record))
+                    # 文件登记完成后立即提交并释放 SQLite 写锁；后续工作区载入不阻塞其他数据库读写。
                     run.output_file_id = report["files"][-1]["file_id"] if report["files"] else None
+                for output, name, is_archive, sheets, record in registered_records:
+                    if is_archive or bulk_output:
+                        continue
+                    try:
+                        loaded = file_service.load_into_workspace(host.ws, record, sheets=sheets, protect=True)
+                        for info in loaded:
+                            created_tables.append(info.name)
+                            host.ws.update_meta(info.name, created_by="run_python_script",
+                                                description=f"Python 脚本结果，run_id={run_id}")
+                            file_tables[info.name] = {"ref": f"脚本_{run_id}/{output.name}", "sheet": info.sheet, "header": info.header}
+                    except ReadError:
+                        report["warnings"].append(f"「{name}」没有可供数据分析的非空表，文件仍可下载。")
+                if bulk_output:
+                    report["bulk_output"] = True
+                for label, df in outcome.result_tables.items():
+                    name = host.ws.unique_name(sanitize_table_name(str(label)))
+                    host.ws.put_dataframe(name, df, label=str(label), source="computed", role="derived",
+                                          created_by="run_python_script", description=f"Python 脚本结果，run_id={run_id}")
+                    output_tables[str(label)] = name
+                    if label in outcome.display_tables:
+                        created_tables.append(name)
+                    else:
+                        # 分析工作区在本轮结束时清理；中间表另存运行快照，供执行明细查看，
+                        # 不产生 table 事件，也不把调试数据当作正式交付结果。
+                        saved_internal_tables = True
+                        diagnostics = run_service.run_workspaces.get(run_id)
+                        diagnostics.put_dataframe(
+                            name, df, label=str(label), source="computed", role="derived",
+                            created_by="run_python_script", description=f"Python 脚本中间数据，run_id={run_id}",
+                        )
+                        report["internal_tables"].append({"name": name, "rows": len(df),
+                                                          "columns": [str(column) for column in df.columns], "run_id": run_id})
+                if cancel_event.is_set():
+                    raise InterruptedError("用户已停止脚本")
+                report["table_names"] = created_tables
+                report["tables"] = [{"name": name, "rows": host.ws.require(name).rows,
+                                     "columns": host.ws.require(name).column_names} for name in created_tables]
+                if not outcome.checks:
+                    report["warnings"].append("脚本执行成功，尚未声明业务校验；请继续核对用户要求，不将无异常视为全部达标。")
+                if not report["files"] and not report["table_names"] and not report["internal_tables"] and not outcome.result and not outcome.stdout:
+                    report["warnings"].append("脚本没有返回文件、数据表或结果摘要，仍需完成用户目标。")
+                if not report["files"]:
+                    report["warnings"].append("本次未声明交付文件；如需交付，将最终文件列入 deliver_files，临时测试文件不要列入。")
                 # 只记录实际执行的代码和依赖，不再次执行，也不创建永久流程卡片。
                 try:
                     with session_scope() as db:

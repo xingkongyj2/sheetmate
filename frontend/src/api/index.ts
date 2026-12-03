@@ -255,6 +255,28 @@ export const fileApi = {
   remove: async (id: string, customerId?: string, recipeId?: string, conversationId?: string) =>
     http.delete(`/files/${id}`, { params: { customer_id: customerId, recipe_id: recipeId, conversation_id: conversationId } }),
   downloadUrl: (id: string) => `/api/files/${id}/download?t=${Date.now()}`,
+  /** 批量打包下载多个文件（后端自动还原脱敏令牌并流式返回 .zip）。 */
+  downloadZip: async (fileIds: string[], filename?: string) => {
+    const resp = await http.post<Blob>(
+      '/files/download-zip',
+      { file_ids: fileIds, ...(filename ? { filename } : {}) },
+      { responseType: 'blob', timeout: 300_000 },
+    )
+    const disposition = String(resp.headers['content-disposition'] ?? '')
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+    let name = filename || `批量结果_${fileIds.length}个文件.zip`
+    if (utf8Match?.[1]) {
+      try { name = decodeURIComponent(utf8Match[1]) } catch { /* 保留默认名 */ }
+    }
+    const url = URL.createObjectURL(resp.data)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = name
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  },
   /** 按链接读取任意在线表格（后端代取）：返回文件内容与文件名。 */
   fetchUrl: async (url: string, signal?: AbortSignal) => {
     const resp = await http.post<Blob>('/files/fetch-url', { url }, { responseType: 'blob', signal, timeout: 60_000 })
@@ -277,6 +299,23 @@ export const recipeApi = {
     (await http.get<RecipeVersionChanges>(`/recipes/${id}/versions/${version}/changes`)).data,
   update: async (id: string, recipe: RecipeJSON) => (await http.put<{ recipe: RecipeBrief }>(`/recipes/${id}`, recipe)).data.recipe,
   remove: async (id: string) => http.delete(`/recipes/${id}`),
+  /** 直接新建一条「逻辑描述」流程（每次执行按处理描述灵活生成逻辑） */
+  createLogic: async (
+    customerId: string,
+    body: {
+      name: string
+      instruction: string
+      description?: string
+      inputs?: { alias: string; kind?: 'file' | 'table'; file_pattern?: string; description?: string }[]
+      output_file_rules?: Record<string, unknown>[]
+    },
+  ) =>
+    (await http.post<{ recipe: RecipeBrief; flow: RecipeFlowData }>(`/customers/${customerId}/recipes`, body)).data,
+  /** 直接修改流程节点并保存为新版本 */
+  editNodes: async (id: string, body: { edits: Record<string, unknown>[]; base_version?: number; note?: string }) =>
+    (await http.post<{ saved: boolean; version: number; name: string; changes: string[]; warnings: string[]; flow: RecipeFlowData }>(
+      `/recipes/${id}/nodes/edit`, body,
+    )).data,
   /** 导入「完整流程包（.zip）」到指定客户（含空客户，仅支持完整格式导入） */
   importPackage: async (customerId: string, file: File) => {
     const form = new FormData()

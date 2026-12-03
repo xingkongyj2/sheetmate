@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from sheetmate.api.customers.schemas import FormulaGenerateBody
-from sheetmate.api.recipes.schemas import GlobalTrialBody, MatchBody, NodeEditBody, RunBody
+from sheetmate.api.recipes.schemas import CreateLogicRecipeBody, GlobalTrialBody, MatchBody, NodeEditBody, RunBody
 
 from typing import Any, Literal
 
@@ -81,6 +81,23 @@ def export_package(recipe_id: str, mode: Literal["exact", "rebuild"] = "exact",
     filename, data = package_service.export_package(db, recipe, mode=mode)
     return Response(data, media_type="application/zip",
                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"})
+
+
+@router.post("/customers/{customer_id}/recipes")
+def create_logic_recipe(customer_id: str, body: CreateLogicRecipeBody, background: BackgroundTasks,
+                        db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
+    """直接为客户新建一条「逻辑描述」流程（每次执行按处理描述结合当次输入灵活生成逻辑）。"""
+    record = recipe_service.create_logic_recipe(
+        db, user, customer_id,
+        name=body.name,
+        instruction=body.instruction,
+        description=body.description,
+        inputs=[item.model_dump() for item in body.inputs],
+        output_file_rules=body.output_file_rules,
+    )
+    recipe = recipe_service.record_to_recipe(record)
+    _refresh_later(db, background, record.customer_id)
+    return {"ok": True, "recipe": recipe_service.recipe_brief(record), "flow": recipe.flow()}
 
 
 @router.post("/customers/{customer_id}/recipes/import")

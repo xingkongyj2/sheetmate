@@ -43,16 +43,68 @@ def create_run(db: Session, *, kind: str, user_id: int | None, customer_id: str 
     return run
 
 
-def output_path(run: Run, filename: str) -> Path:
-    owner = run.customer_id or (f"conv_{run.conversation_id}" if run.conversation_id else "shared")
+def output_path_for(run_id: str, filename: str, *, customer_id: str | None = None,
+                    conversation_id: str | None = None) -> Path:
+    owner = customer_id or (f"conv_{conversation_id}" if conversation_id else "shared")
     folder = settings.outputs_dir / owner
     folder.mkdir(parents=True, exist_ok=True)
-    return folder / f"{run.id}_{filename}"
+    return folder / f"{run_id}_{filename}"
+
+
+def output_path(run: Run, filename: str) -> Path:
+    return output_path_for(run.id, filename, customer_id=run.customer_id, conversation_id=run.conversation_id)
+
+
+def prepare_delivery_files(
+    run_id: str,
+    artifacts: list[dict[str, Any]],
+    *,
+    customer_id: str | None = None,
+    conversation_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """在数据库写事务之外完成交付文件的复制、读表与画像，避免批量交付长占 SQLite 写锁。"""
+    from sheetmate.services.files import service as file_service
+
+    prepared: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    try:
+        for artifact in artifacts:
+            source_path = Path(artifact["path"])
+            resolved = source_path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            name = file_service.safe_filename(artifact.get("name") or source_path.name)
+            path = output_path_for(run_id, f"{uuid4().hex[:8]}_{name}",
+                                   customer_id=customer_id, conversation_id=conversation_id)
+            link_or_copy(source_path, path)
+            sheets = None
+            if path.suffix.lower() != ".zip":
+                try:
+                    sheets = file_service.read_file_sheets(path)
+                except Exception:
+                    sheets = None
+            profile = file_service.profile_file(path, sheets=sheets)
+            prepared.append({
+                "artifact": artifact,
+                "source_path": source_path,
+                "resolved_source": str(resolved),
+                "name": name,
+                "path": path,
+                "sheets": sheets,
+                "profile": profile,
+            })
+    except BaseException:
+        for item in prepared:
+            item["path"].unlink(missing_ok=True)
+        raise
+    return prepared
 
 
 def register_delivery_files(db: Session, run: Run, artifacts: list[dict[str, Any]], *, user_id: int | None,
                             delivery_status: str = "final",
-                            sheet_cache: dict[str, list[Any]] | None = None) -> list[dict[str, Any]]:
+                            sheet_cache: dict[str, list[Any]] | None = None,
+                            prepared: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """把正式交付复制到独立输出件，保留内部文件供后续步骤或断点重跑使用。
 
     每个交付文件只解析一次：登记画像时读到的工作表交给调用方的 sheet_cache（键为源文件路径），
@@ -60,34 +112,31 @@ def register_delivery_files(db: Session, run: Run, artifacts: list[dict[str, Any
     """
     from sheetmate.services.files import service as file_service
 
-    copied: list[Path] = []
+    items = prepared if prepared is not None else prepare_delivery_files(
+        run.id, artifacts, customer_id=run.customer_id, conversation_id=run.conversation_id,
+    )
     deliveries: list[dict[str, Any]] = []
-    seen: set[Path] = set()
+    occupied = file_service.occupied_filenames(
+        db, customer_id=run.customer_id, conversation_id=run.conversation_id, user_id=user_id,
+        only_kind="output", run_id=run.id, intermediate=delivery_status == "intermediate",
+    )
     try:
-        for artifact in artifacts:
-            source_path = Path(artifact["path"])
-            if source_path.resolve() in seen:
-                continue
-            seen.add(source_path.resolve())
-            name = file_service.safe_filename(artifact.get("name") or source_path.name)
-            path = output_path(run, f"{uuid4().hex[:8]}_{name}")
-            copied.append(path)
-            link_or_copy(source_path, path)  # 写出路径均为原子替换，交付件与内部文件可共用同一份数据
-            sheets = None
-            try:
-                sheets = file_service.read_file_sheets(path)
-            except Exception:
-                sheets = None  # 读取失败（损坏、图片等非表格文件）交给登记按原有规则处理
-            record = file_service.register_output(db, path=path, filename=name, customer_id=run.customer_id,
-                                                  conversation_id=run.conversation_id, run_id=run.id, user_id=user_id,
-                                                  delivery_status=delivery_status, sheets=sheets)
+        for item in items:
+            path = item["path"]
+            sheets = item["sheets"]
+            record = file_service.register_output(
+                db, path=path, filename=item["name"], customer_id=run.customer_id,
+                conversation_id=run.conversation_id, run_id=run.id, user_id=user_id,
+                delivery_status=delivery_status, sheets=sheets, occupied=occupied,
+                profile=item["profile"],
+            )
             if sheets is not None and sheet_cache is not None:
-                sheet_cache[str(source_path)] = sheets
-            record.profile = {**(record.profile or {}), "source_path": str(source_path.resolve())}
-            deliveries.append({**artifact, **file_service.file_dict(record)})
+                sheet_cache[str(item["source_path"])] = sheets
+            record.profile = {**(record.profile or {}), "source_path": item["resolved_source"]}
+            deliveries.append({**item["artifact"], **file_service.file_dict(record)})
     except BaseException:
-        for path in copied:
-            path.unlink(missing_ok=True)
+        for item in items:
+            item["path"].unlink(missing_ok=True)
         raise
     return deliveries
 

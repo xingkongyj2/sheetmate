@@ -49,3 +49,14 @@ TOOL_CALL_BUDGET = _env_int("TOOL_CALL_BUDGET", 5000)
 
 # AI 生成公式失败后，最多重新生成几次。
 FORMULA_MAX_ATTEMPTS = _env_int("FORMULA_MAX_ATTEMPTS", 10)
+
+# ---- Python 脚本沙箱（批量拆分与大产出适配） ----
+
+# 单次 Python 脚本运行超时（秒）；拆分上百个带格式工作簿时默认 30 秒容易超时，默认放宽到 300 秒。
+SCRIPT_TIMEOUT_SECONDS = _env_float("SCRIPT_TIMEOUT_SECONDS", 300)
+
+# 单次脚本 deliver_files 最多可声明交付的文件数（用于按客户/门店拆分成上百个子文件；更多时可打包为 .zip）。
+SCRIPT_MAX_DELIVER_FILES = _env_int("SCRIPT_MAX_DELIVER_FILES", 500)
+
+# 单次脚本所有交付文件的总大小上限（MB）。
+SCRIPT_MAX_OUTPUT_MB = _env_int("SCRIPT_MAX_OUTPUT_MB", 500)

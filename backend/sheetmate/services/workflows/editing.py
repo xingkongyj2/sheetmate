@@ -98,6 +98,12 @@ def step_info(recipe: Recipe, step: Any) -> dict[str, Any]:
             if clipped:
                 script["truncated"] = True
         info["script"] = script
+    if step.kind == "logic":
+        instruction = str(step.params.get("instruction") or step.description or "").strip()
+        if instruction:
+            info["instruction"], clipped = _clip(instruction)
+            if clipped:
+                info["instruction_truncated"] = True
     return info
 
 

@@ -120,6 +120,9 @@ export interface FileArtifact {
   kind?: 'input' | 'expected' | 'output'
   kind_label?: string
   download_url: string
+  media_type?: string
+  archive?: boolean
+  entry_count?: number
   sheets?: { sheet: string; rows: number }[]
   run_id?: string
   delivery_status?: FileDeliveryStatus
@@ -532,11 +535,23 @@ function mergeEvent(msg: UiMessage, e: AgentEvent, suppressCompletionDraft = fal
           id: step.id, name: step.name, action: step.action, formula: step.formula, kind: step.kind,
           formula_kind: step.formula_kind, description: step.description, output: step.output,
           inputs: [...(step.inputs ?? [])],
+          ...(step.instruction ? { instruction: step.instruction } : {}),
+          ...(step.output_file_rules?.length ? { output_file_rules: [...step.output_file_rules] } : {}),
           ...scriptReferences(step)[0],
         })),
         outputs: e.flow.outputs.map((output: RecipeFlowData['outputs'][number]) => ({ name: output.name, source: output.source })),
         output_files: e.flow.output_files?.map((file: NonNullable<RecipeFlowData['output_files']>[number]) => ({
           name: file.name, ref: file.ref, source: file.source, sources: [...file.sources],
+          ...(file.mode ? { mode: file.mode } : {}),
+          ...(file.rule_id ? { rule_id: file.rule_id } : {}),
+          ...(file.pattern ? { pattern: file.pattern } : {}),
+          ...(file.extensions ? { extensions: [...file.extensions] } : {}),
+          ...(file.min_count !== undefined ? { min_count: file.min_count } : {}),
+          ...(file.max_count !== undefined ? { max_count: file.max_count } : {}),
+          ...(file.description ? { description: file.description } : {}),
+          ...(file.sample_names ? { sample_names: [...file.sample_names] } : {}),
+          ...(file.sample_count !== undefined ? { sample_count: file.sample_count } : {}),
+          ...(file.step_id !== undefined ? { step_id: file.step_id } : {}),
         })),
       },
     }
@@ -672,7 +687,7 @@ function mergeEvent(msg: UiMessage, e: AgentEvent, suppressCompletionDraft = fal
     }
     case 'file': {
       const status = e.delivery_status === 'superseded' ? 'superseded' : msg.deliveryStatuses?.[e.file_id] ?? e.delivery_status
-      const file: FileArtifact = { file_id: e.file_id, toolCallId: e.tool_call_id, filename: e.filename, kind: e.kind, kind_label: e.kind_label, download_url: e.download_url, sheets: e.sheets, run_id: e.run_id,
+      const file: FileArtifact = { file_id: e.file_id, toolCallId: e.tool_call_id, filename: e.filename, kind: e.kind, kind_label: e.kind_label, download_url: e.download_url, media_type: e.media_type, archive: e.archive === true, entry_count: typeof e.entry_count === 'number' ? e.entry_count : undefined, sheets: e.sheets, run_id: e.run_id,
         delivery_status: status, intermediate: status ? status === 'intermediate' || status === 'superseded' : e.intermediate, explicit: e.explicit === true }
       const progress = e.tool_call_id ? findProgress(msg, e.tool_call_id) : undefined
       if (progress) addProgressFile(progress, file)

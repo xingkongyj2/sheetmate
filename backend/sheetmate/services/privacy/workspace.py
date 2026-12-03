@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import logging
 import os
 import re
@@ -214,11 +215,91 @@ def _restore_xml(guard: Any, text: str) -> str:
     return TOKEN_RE.sub(lambda match: escape(guard.restore_text(match.group(0))), text)
 
 
+def _has_workbook_tokens_bytes(data: bytes) -> bool:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return any(
+                _XML_PARTS.match(item.filename)
+                and TOKEN_RE.search(archive.read(item.filename).decode("utf-8", "ignore"))
+                for item in archive.infolist()
+            )
+    except (zipfile.BadZipFile, OSError):
+        return False
+
+
+def _restore_workbook_bytes(guard: Any, data: bytes) -> bytes | None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as source:
+            changed: dict[str, bytes] = {}
+            for item in source.infolist():
+                if not _XML_PARTS.match(item.filename):
+                    continue
+                part = source.read(item.filename)
+                if b"_" not in part:
+                    continue
+                text = part.decode("utf-8")
+                restored = _restore_xml(guard, text)
+                if restored != text:
+                    changed[item.filename] = restored.encode("utf-8")
+            if not changed:
+                return None
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w") as target:
+                for item in source.infolist():
+                    payload = changed.get(item.filename)
+                    target.writestr(item, payload if payload is not None else source.read(item.filename),
+                                    compress_type=item.compress_type)
+            return out.getvalue()
+    except (zipfile.BadZipFile, OSError):
+        return None
+
+
+def _restore_zip_archive(guard: Any, path: Path) -> bool:
+    if not zipfile.is_zipfile(path):
+        return False
+    with zipfile.ZipFile(path) as source:
+        changed: dict[str, bytes] = {}
+        for item in source.infolist():
+            if item.is_dir():
+                continue
+            inner_suffix = Path(item.filename).suffix.lower()
+            if inner_suffix in {".csv", ".txt"}:
+                raw = source.read(item.filename)
+                try:
+                    text = raw.decode("utf-8-sig", errors="strict")
+                except UnicodeDecodeError:
+                    continue
+                restored = guard.restore_text(text)
+                if restored != text:
+                    changed[item.filename] = restored.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
+            elif inner_suffix in {".xlsx", ".xlsm"}:
+                restored_bytes = _restore_workbook_bytes(guard, source.read(item.filename))
+                if restored_bytes is not None:
+                    changed[item.filename] = restored_bytes
+        if not changed:
+            return False
+        temporary = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+        try:
+            with zipfile.ZipFile(temporary, "w") as target:
+                for item in source.infolist():
+                    payload = changed.get(item.filename)
+                    target.writestr(item, payload if payload is not None else source.read(item.filename),
+                                    compress_type=item.compress_type)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    from sheetmate.engine.workbooks.atomic import replace_file
+
+    replace_file(temporary, path)
+    privacy.log.emit("info", "还原", f"{path.name}：压缩包内 {len(changed)} 个文件的令牌已还原", file=path.name)
+    return True
+
+
 def restore_file(path: Path) -> bool:
     """结果文件里的令牌换回真实值，原地替换；没有令牌就一个字节都不动。返回有没有改动。"""
     guard = privacy.guard
     suffix = path.suffix.lower()
-    if guard is None or suffix not in {".xlsx", ".xlsm", ".csv", ".txt"}:
+    if guard is None or suffix not in {".xlsx", ".xlsm", ".csv", ".txt", ".zip"}:
         return False
     try:
         if suffix in {".csv", ".txt"}:
@@ -229,6 +310,8 @@ def restore_file(path: Path) -> bool:
                 return False
             path.write_bytes(restored.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"))
             return True
+        if suffix == ".zip":
+            return _restore_zip_archive(guard, path)
         return _restore_workbook(guard, path)
     except Exception:  # 还原失败不能毁掉结果文件：保留原文件，并留下记录（令牌留在文件里，用户一眼能看出来）
         logger.exception("结果文件还原令牌失败：%s", path)
@@ -245,7 +328,19 @@ def _has_tokens(path: Path) -> bool:
             with zipfile.ZipFile(path) as archive:
                 return any(_XML_PARTS.match(item.filename) and TOKEN_RE.search(archive.read(item.filename).decode("utf-8", "ignore"))
                            for item in archive.infolist())
-    except OSError:
+        if suffix == ".zip" and zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                for item in archive.infolist():
+                    if item.is_dir():
+                        continue
+                    inner_suffix = Path(item.filename).suffix.lower()
+                    if inner_suffix in {".csv", ".txt"}:
+                        if TOKEN_RE.search(archive.read(item.filename).decode("utf-8-sig", "ignore")):
+                            return True
+                    elif inner_suffix in {".xlsx", ".xlsm"}:
+                        if _has_workbook_tokens_bytes(archive.read(item.filename)):
+                            return True
+    except (zipfile.BadZipFile, OSError):
         return False
     return False
 

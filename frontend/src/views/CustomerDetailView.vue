@@ -16,6 +16,7 @@ import MascotLoader from '@/components/brand/MascotLoader.vue'
 import BaseModal from '@/components/common/BaseModal.vue'
 import CustomerFormDialog from '@/components/customer/CustomerFormDialog.vue'
 import CustomerLogicSummary from '@/components/customer/CustomerLogicSummary.vue'
+import LogicRecipeDialog from '@/components/customer/LogicRecipeDialog.vue'
 import MemoryPanel from '@/components/customer/MemoryPanel.vue'
 import RecipePanel from '@/components/customer/RecipePanel.vue'
 import RunRecipeDialog from '@/components/customer/RunRecipeDialog.vue'
@@ -53,6 +54,7 @@ const customer = ref<CustomerDetail | null>(null)
 const loading = ref(true)
 const summarizing = ref(false)
 const editing = ref(false)
+const creatingLogic = ref(false)
 const runDialog = ref<{ recipeId: string | null } | null>(null)
 const runRecipe = computed(() => {
   const recipe = customer.value?.recipes.find((item) => item.recipe_id === runDialog.value?.recipeId) ?? null
@@ -183,6 +185,11 @@ async function onEdited() {
   await Promise.all([load(), store.refreshCustomers()])
 }
 
+async function onLogicCreated() {
+  creatingLogic.value = false
+  await Promise.all([load(), store.refreshCustomers()])
+}
+
 const importingRecipe = ref(false)
 async function importRecipePackage(event: Event) {
   const input = event.target as HTMLInputElement
@@ -303,6 +310,11 @@ async function importRecipePackage(event: Event) {
 
       <!-- 流程 -->
       <section v-else-if="tab === 'recipes'" class="mt-6 space-y-5">
+        <div v-if="customer.recipes.length" class="flex justify-end">
+          <button type="button" class="btn-line h-8 gap-1.5 px-3.5 py-0 text-xs" @click="creatingLogic = true">
+            <Sparkles class="size-3.5 text-[#6265DC]" />新建逻辑流程
+          </button>
+        </div>
         <RecipePanel
           v-for="recipe in orderedRecipes"
           :key="`${customer.id}:${recipe.recipe_id}`"
@@ -316,11 +328,16 @@ async function importRecipePackage(event: Event) {
         <div v-if="!customer.recipes.length" class="flex flex-col items-center rounded-[24px] bg-white px-6 py-12 text-center shadow-[0_4px_24px_-8px_rgba(34,34,66,0.10),0_0_0_1px_rgba(34,34,66,0.035)]">
           <CustomerEmptyIllustration kind="recipes" />
           <p class="mt-3 text-sm text-faint">还没有流程</p>
-          <label class="btn-ink mt-4 h-9 cursor-pointer gap-1.5 px-4 py-0 text-xs" :class="{ 'pointer-events-none opacity-45': importingRecipe }" title="仅支持导入完整流程包（.zip）">
-            <LoaderCircle v-if="importingRecipe" class="size-3.5 animate-spin" /><FolderUp v-else class="size-3.5" />
-            <span>{{ importingRecipe ? '导入中…' : '导入完整流程包' }}</span>
-            <input type="file" class="hidden" accept=".zip" :disabled="importingRecipe" @change="importRecipePackage" />
-          </label>
+          <div class="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+            <button type="button" class="btn-ink h-9 gap-1.5 px-4 py-0 text-xs" @click="creatingLogic = true">
+              <Sparkles class="size-3.5" />新建逻辑流程
+            </button>
+            <label class="btn-line h-9 cursor-pointer gap-1.5 px-4 py-0 text-xs" :class="{ 'pointer-events-none opacity-45': importingRecipe }" title="仅支持导入完整流程包（.zip）">
+              <LoaderCircle v-if="importingRecipe" class="size-3.5 animate-spin" /><FolderUp v-else class="size-3.5" />
+              <span>{{ importingRecipe ? '导入中…' : '导入完整流程包' }}</span>
+              <input type="file" class="hidden" accept=".zip" :disabled="importingRecipe" @change="importRecipePackage" />
+            </label>
+          </div>
         </div>
       </section>
 
@@ -362,6 +379,12 @@ async function importRecipePackage(event: Event) {
       <p v-else class="py-10 text-center text-sm text-faint">还没有对话</p>
     </BaseModal>
     <CustomerFormDialog v-if="editing && customer" :customer="customer" @close="editing = false" @saved="onEdited" />
+    <LogicRecipeDialog
+      v-if="creatingLogic && customer"
+      :customer-id="customer.id"
+      @close="creatingLogic = false"
+      @saved="onLogicCreated"
+    />
     <RunRecipeDialog
       v-if="runRecipe && customer"
       :key="runRecipe.recipe_id"

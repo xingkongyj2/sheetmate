@@ -15,19 +15,20 @@ _STR = {"type": "string", "minLength": 1}
 _MAX_TEXT = 30_000
 
 EDIT_OPERATIONS = ["update_workflow", "rename_input_file", "rename_input_alias", "rename_output_file", "rename_output_sheet",
-                   "remove_input", "remove_output", "update_step", "rename_script", "edit_script"]
+                   "remove_input", "remove_output", "update_step", "rename_script", "edit_script",
+                   "update_output_rules", "edit_logic"]
 
 EDIT_ITEM_SCHEMA = _obj({
     "op": {"type": "string", "enum": EDIT_OPERATIONS},
     "name": {"type": "string", "description": "update_workflow：新流程名；rename_output_file / rename_output_sheet / remove_output：当前名字；update_step：新步骤名"},
     "new_name": {**_STR, "description": "rename_output_file / rename_output_sheet 的新名字（文件名可不带扩展名，扩展名不能变）"},
     "ref": {**_STR, "description": "rename_output_file：同名文件有多个时用 ref 指定"},
-    "description": {"type": "string", "description": "update_workflow 流程说明 / rename_input_file 输入说明 / update_step 步骤说明"},
+    "description": {"type": "string", "description": "update_workflow 流程说明 / rename_input_file 输入说明 / update_step 步骤说明 / edit_logic 可选短说明"},
     "alias": {**_STR, "description": "rename_input_file / rename_input_alias / remove_input：当前的完整输入别名"},
     "new_alias": {**_STR, "description": "rename_input_alias：新的输入别名（流程图上输入和步骤引用处显示的名字）；会同步修改所有引用，不能含引号和路径分隔符"},
     "file_pattern": {**_STR, "description": "rename_input_file：新的文件名匹配规则，例如 订单表*"},
     "source_file": {**_STR, "description": "rename_input_file：新的来源文件名（仅记录，运行时按 file_pattern 匹配）"},
-    "step_id": {"type": "integer", "minimum": 1, "description": "update_step / rename_script / edit_script：真实步骤编号"},
+    "step_id": {"type": "integer", "minimum": 1, "description": "update_step / rename_script / edit_script / update_output_rules / edit_logic：真实步骤编号"},
     "title": {**_STR, "description": "rename_script：新脚本名（最多 15 字）"},
     "enabled": {"type": "boolean", "description": "update_step：启用或停用步骤"},
     "explanation": {"type": "string", "description": "update_step：推断依据"},
@@ -35,6 +36,9 @@ EDIT_ITEM_SCHEMA = _obj({
     "code": {"type": "string", "description": "edit_script：整段新脚本（与 replacements 二选一）"},
     "replacements": {"type": "array", "minItems": 1, "description": "edit_script：查找替换列表（与 code 二选一）；old 必须在脚本里唯一，重复出现时加 replace_all=true",
                      "items": _obj({"old": _STR, "new": {"type": "string"}, "replace_all": {"type": "boolean"}}, ["old", "new"])},
+    "instruction": {**_STR, "description": "edit_logic：逻辑描述步骤的新处理描述文本"},
+    "rules": {"type": "array", "description": "update_output_rules：输出文件规则列表，每项 {mode: 'fixed'|'dynamic', name?, pattern?, extensions?, min_count?, max_count?, description?}",
+              "items": {"type": "object"}},
 }, ["op"])
 
 

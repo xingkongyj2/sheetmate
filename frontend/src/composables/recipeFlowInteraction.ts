@@ -10,6 +10,17 @@ export interface FlowFileNode {
   fileId?: string
   source?: string
   sources?: string[]
+  mode?: 'fixed' | 'dynamic'
+  ruleId?: string
+  extensions?: string[]
+  minCount?: number
+  maxCount?: number | null
+  description?: string
+  sampleNames?: string[]
+  sampleCount?: number | null
+  stepId?: number
+  batchCount?: number
+  batchFileIds?: string[]
 }
 
 export type FlowSelection = { kind: 'step'; id: number } | { kind: 'file'; file: FlowFileNode }

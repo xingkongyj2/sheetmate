@@ -22,6 +22,13 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sheetmate.engine.formulas import FormulaLibrary
 from sheetmate.engine.scripts.store import MAX_TITLE_LENGTH, close_brackets, resolve_script_code, script_params
 from sheetmate.engine.tables.sql import sql_table_refs
+from sheetmate.recipe.definition.output_rules import (
+    OutputFileRule,
+    has_explicit_output_rules,
+    normalize_output_file_rules,
+    rule_display_name,
+    rule_summary_text,
+)
 
 
 def _now() -> str:
@@ -33,6 +40,8 @@ REMOVED_OUTPUT_REFS = "removed_output_refs"
 MAX_RECIPE_NAME = 30  # 流程名最多 30 个字：AI 起的名字常常写成一整句话，列表和标题里放不下
 MAX_STEP_NAME = 30  # 节点（步骤）名同样最多 30 个字；详细做法写在说明里，不放进名字
 MAX_SCRIPT_STEP_NAME = MAX_TITLE_LENGTH  # Python 脚本步骤的名字就是脚本标题，最多 15 个字
+LOGIC_FORMULA_ID = "logic_description"
+MAX_LOGIC_INSTRUCTION = 20_000  # 逻辑描述步骤的处理说明字符上限
 
 
 def new_recipe_id() -> str:
@@ -73,15 +82,15 @@ class StepAssertion(BaseModel):
 
 
 class RecipeStep(BaseModel):
-    """Recipe 的一步：公式、SQL 或沙箱 Python；output 同时作为文件产物的逻辑命名空间。"""
+    """Recipe 的一步：公式、SQL、沙箱 Python 或逻辑描述；output 同时作为文件产物的逻辑命名空间。"""
 
     model_config = {"extra": "ignore"}
 
     id: int
     name: str
-    kind: Literal["formula", "sql", "python"] = "formula"
+    kind: Literal["formula", "sql", "python", "logic"] = "formula"
     action: str = "custom"  # filter / merge / pivot / aggregate / calculate / clean / output / custom
-    formula: str
+    formula: str = ""
     formula_kind: Literal["builtin", "customer"] = "builtin"
     params: dict[str, Any] = Field(default_factory=dict)
     output: str
@@ -98,13 +107,24 @@ class RecipeStep(BaseModel):
         if isinstance(value, dict):
             value = dict(value)
             if "kind" not in value:
-                value["kind"] = {"custom_sql": "sql", "python_script": "python"}.get(value.get("formula"), "formula")
+                value["kind"] = {
+                    "custom_sql": "sql",
+                    "python_script": "python",
+                    LOGIC_FORMULA_ID: "logic",
+                }.get(value.get("formula"), "formula")
+            if value["kind"] == "logic" and not str(value.get("formula") or "").strip():
+                value["formula"] = LOGIC_FORMULA_ID
             params = value.get("params")
             if value["kind"] == "python" and isinstance(params, dict):
                 code = params.get("code")
                 # 旧流程和模型新生成的代码只物化一次；无效代码仍交给 check_recipe 汇总错误。
                 if isinstance(code, str) and code.strip() and len(code.encode("utf-8")) <= 100_000:
                     value["params"] = script_params(params, title=str(value.get("name") or "Python 脚本"))
+            elif value["kind"] == "logic":
+                params = dict(params) if isinstance(params, dict) else {}
+                if not str(params.get("instruction") or "").strip() and str(value.get("description") or "").strip():
+                    params["instruction"] = str(value["description"]).strip()
+                value["params"] = params
         return value
 
     @field_validator("name")
@@ -275,6 +295,10 @@ class Recipe(BaseModel):
                     "inputs": list(dict.fromkeys(step_table_refs(s) + step_file_refs(s))),
                     **({key: s.params[key] for key in ("script_id", "script_title", "script_filename") if key in s.params}
                        if s.kind == "python" else {}),
+                    **({"instruction": str(s.params.get("instruction") or s.description or "").strip()}
+                       if s.kind == "logic" else {}),
+                    **({"output_file_rules": list(s.params["output_file_rules"])}
+                       if s.kind in {"python", "logic"} and isinstance(s.params.get("output_file_rules"), list) and s.params["output_file_rules"] else {}),
                 }
                 for s in self.ordered_steps()
             ],
@@ -292,13 +316,14 @@ class Recipe(BaseModel):
         files: dict[str, dict[str, Any]] = {}
         consumed.update(self.metadata.get(REMOVED_OUTPUT_REFS) or [])
         for index, step in enumerate(steps):
-            if step.kind != "python":
+            if step.kind not in {"python", "logic"}:
                 continue
             export = step.params.get("workbook_export")
             if export is not None and index < len(steps) - 1:
                 continue  # 与执行器一致：中途导出的工作簿供后续处理使用。
+            explicit_rules = has_explicit_output_rules(step.params)
             declarations = step.params.get("output_files")
-            if declarations is None:
+            if declarations is None and not explicit_rules and step.kind == "python":
                 # 旧快照只记了文件导入的表；无表的交付文件从新版声明读取。
                 refs = [spec["ref"] for spec in step.params.get("file_tables", {}).values()
                         if isinstance(spec, dict) and isinstance(spec.get("ref"), str)]
@@ -309,14 +334,70 @@ class Recipe(BaseModel):
                     declarations.append({"name": name, "ref": f"{step.output}/{name}"})
                 if not declarations and index == len(steps) - 1 and not self.output_spec and not step_output_tables(step):
                     declarations = [{"name": "输出文件（名称待确认）", "ref": ""}]
+            seen_fixed_names: set[str] = set()
             for item in declarations if isinstance(declarations, list) else []:
                 if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
                     continue
                 ref = item.get("ref", "")
                 if not isinstance(ref, str) or ref in consumed:
                     continue
-                files[ref or f"unknown:{step.id}"] = {"name": item["name"], "ref": ref,
-                                                    "source": step.output, "sources": [step.output]}
+                seen_fixed_names.add(item["name"])
+                files[ref or f"unknown:{step.id}"] = {
+                    "name": item["name"], "ref": ref, "mode": "fixed", "step_id": step.id,
+                    "source": step.output, "sources": [step.output],
+                }
+            if explicit_rules:
+                try:
+                    parsed_rules = normalize_output_file_rules(step.params.get("output_file_rules"), step_output=step.output)
+                except ValueError:
+                    parsed_rules = []
+                for rule_index, rule in enumerate(parsed_rules):
+                    if rule.mode == "fixed":
+                        ref = rule.ref or f"{step.output}/{rule.name}"
+                        if ref in consumed or rule.name in seen_fixed_names:
+                            continue
+                        seen_fixed_names.add(rule.name)
+                        files[ref] = {
+                            "name": rule.name, "ref": ref, "mode": "fixed", "step_id": step.id,
+                            "description": rule.description,
+                            "source": step.output, "sources": [step.output],
+                        }
+                    else:
+                        rule_key = f"rule:{step.id}:{rule_index}"
+                        files[rule_key] = {
+                            "name": rule_display_name(rule),
+                            "ref": "",
+                            "rule_id": rule_key,
+                            "mode": "dynamic",
+                            "pattern": rule.pattern,
+                            "extensions": list(rule.extensions),
+                            "min_count": rule.min_count,
+                            "max_count": rule.max_count,
+                            "description": rule.description or rule_summary_text(rule),
+                            "sample_names": list(rule.sample_names),
+                            "sample_count": rule.sample_count,
+                            "step_id": step.id,
+                            "source": step.output,
+                            "sources": [step.output],
+                        }
+            elif step.kind == "logic" and not seen_fixed_names and index == len(steps) - 1 and not self.output_spec and not step_output_tables(step):
+                rule_key = f"rule:{step.id}:default"
+                files[rule_key] = {
+                    "name": "按逻辑描述动态输出",
+                    "ref": "",
+                    "rule_id": rule_key,
+                    "mode": "dynamic",
+                    "pattern": "*",
+                    "extensions": [],
+                    "min_count": 0,
+                    "max_count": None,
+                    "description": "每次运行时根据当前输入与逻辑描述灵活生成结果文件",
+                    "sample_names": [],
+                    "sample_count": None,
+                    "step_id": step.id,
+                    "source": step.output,
+                    "sources": [step.output],
+                }
         table_sources = list(dict.fromkeys(o.source for o in self.output_spec))
         if not table_sources and steps and not self.metadata.get("explicit_outputs"):
             table_sources = step_output_tables(steps[-1])
@@ -336,7 +417,7 @@ _TABLE_PARAM_TYPES = {"table", "tables"}
 
 def step_table_refs(step: RecipeStep, library: FormulaLibrary | None = None) -> list[str]:
     """这一步读了哪些表。"""
-    if step.kind == "python":
+    if step.kind in {"python", "logic"}:
         values = step.params.get("input_tables", [])
         refs = [str(value) for value in values] if isinstance(values, list) else []
         bindings = step.params.get("table_bindings", {})
@@ -368,16 +449,23 @@ def step_table_refs(step: RecipeStep, library: FormulaLibrary | None = None) -> 
 
 
 def step_file_refs(step: RecipeStep) -> list[str]:
-    """文件输入引用输入别名，或前序脚本的 output/文件名。"""
-    values = step.params.get("input_files", {}) if step.kind == "python" else {}
+    """文件输入引用输入别名，或前序脚本/逻辑步骤的 output/文件名。"""
+    values = step.params.get("input_files", {}) if step.kind in {"python", "logic"} else {}
     return list(dict.fromkeys(str(value) for value in values.values())) if isinstance(values, dict) else []
 
 
 def step_output_tables(step: RecipeStep) -> list[str]:
-    if step.kind != "python":
+    if step.kind not in {"python", "logic"}:
         return [step.output]
     mapping = step.params.get("output_tables")
-    outputs = [step.output] if mapping is None else list(mapping.values()) if isinstance(mapping, dict) else []
+    if step.kind == "logic" and mapping is None:
+        # 声明了输出文件规则或文件交付模式的逻辑步骤不强行要求固定结果表，避免误导系统再导出默认工作簿。
+        if has_explicit_output_rules(step.params) or step.params.get("output_files") or step.params.get("output_mode") == "file":
+            outputs: list[str] = []
+        else:
+            outputs = [step.output] if step.params.get("output_mode") == "table" else []
+    else:
+        outputs = [step.output] if mapping is None else list(mapping.values()) if isinstance(mapping, dict) else []
     file_tables = step.params.get("file_tables", {})
     if isinstance(file_tables, dict):
         outputs.extend(file_tables)
@@ -419,28 +507,37 @@ def check_recipe(recipe: Recipe, library: FormulaLibrary) -> list[str]:
         if step.id in seen_ids:
             problems.append(f"{label}：步骤 id 重复")
         seen_ids.add(step.id)
-        if step.kind == "python":
-            if step.formula != "python_script":
-                problems.append(f"{label}：Python 步骤的 formula 必须为 python_script")
-            try:
-                code = resolve_script_code(step.params)
-            except (OSError, ValueError) as exc:
-                code = None
-                problems.append(f"{label}：无法读取 Python 脚本：{exc}")
-            if not isinstance(code, str) or not code.strip() or len(code.encode("utf-8")) > 100_000:
-                problems.append(f"{label}：Python 脚本不能为空，且不能超过 100 KB")
-            else:
+        if step.kind in {"python", "logic"}:
+            if step.kind == "python":
+                if step.formula != "python_script":
+                    problems.append(f"{label}：Python 步骤的 formula 必须为 python_script")
                 try:
-                    compile(code, "<recipe_script>", "exec")
-                except SyntaxError as exc:
-                    problems.append(f"{label}：Python 语法错误（第 {exc.lineno} 行）：{exc.msg}")
+                    code = resolve_script_code(step.params)
+                except (OSError, ValueError) as exc:
+                    code = None
+                    problems.append(f"{label}：无法读取 Python 脚本：{exc}")
+                if not isinstance(code, str) or not code.strip() or len(code.encode("utf-8")) > 100_000:
+                    problems.append(f"{label}：Python 脚本不能为空，且不能超过 100 KB")
+                else:
+                    try:
+                        compile(code, "<recipe_script>", "exec")
+                    except SyntaxError as exc:
+                        problems.append(f"{label}：Python 语法错误（第 {exc.lineno} 行）：{exc.msg}")
+            else:
+                if step.formula != LOGIC_FORMULA_ID:
+                    problems.append(f"{label}：逻辑描述步骤的 formula 必须为 {LOGIC_FORMULA_ID}")
+                instruction = str(step.params.get("instruction") or step.description or "").strip()
+                if not instruction:
+                    problems.append(f"{label}：逻辑描述步骤必须填写处理逻辑说明（instruction）")
+                elif len(instruction) > MAX_LOGIC_INSTRUCTION:
+                    problems.append(f"{label}：处理逻辑说明不能超过 {MAX_LOGIC_INSTRUCTION} 个字符")
             tables = step.params.get("input_tables", [])
             if not isinstance(tables, list) or any(not isinstance(t, str) or not t.strip() for t in tables):
                 problems.append(f"{label}：input_tables 必须是表名列表")
             files = step.params.get("input_files", {})
             if not isinstance(files, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
                                                   for k, v in files.items()):
-                problems.append(f"{label}：input_files 必须映射文件别名到输入或前序脚本文件")
+                problems.append(f"{label}：input_files 必须映射文件别名到输入或前序步骤文件")
             for ref in step_file_refs(step):
                 if ref not in file_inputs and not any(ref.startswith(f"{namespace}/") and len(ref) > len(namespace) + 1
                                                      for namespace in file_outputs):
@@ -449,9 +546,9 @@ def check_recipe(recipe: Recipe, library: FormulaLibrary) -> list[str]:
             mapping = step.params.get("output_tables", {})
             if not isinstance(mapping, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
                                                     for k, v in mapping.items()):
-                problems.append(f"{label}：output_tables 必须映射脚本结果表名到流程表名")
+                problems.append(f"{label}：output_tables 必须映射结果表名到流程表名")
             elif len(set(mapping.values())) != len(mapping):
-                problems.append(f"{label}：Python 输出表名有重复")
+                problems.append(f"{label}：输出表名有重复")
             declared_files = step.params.get("output_files")
             if declared_files is not None and (
                 not isinstance(declared_files, list) or any(
@@ -464,17 +561,26 @@ def check_recipe(recipe: Recipe, library: FormulaLibrary) -> list[str]:
                 )
             ):
                 problems.append(f"{label}：output_files 必须声明本步骤输出文件的 name 和 ref")
+            raw_rules = step.params.get("output_file_rules")
+            if raw_rules is not None:
+                try:
+                    parsed_rules = normalize_output_file_rules(raw_rules, step_output=step.output)
+                    for rule in parsed_rules:
+                        if rule.mode == "fixed" and rule.ref and not rule.ref.startswith(f"{step.output}/"):
+                            problems.append(f"{label}：固定输出规则「{rule.name}」的 ref 必须以 {step.output}/ 开头")
+                except ValueError as exc:
+                    problems.append(f"{label}：output_file_rules 无效：{exc}")
             bindings = step.params.get("table_bindings", {})
             if not isinstance(bindings, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
                                                     for k, v in bindings.items()):
-                problems.append(f"{label}：table_bindings 必须映射脚本表名到流程表名")
+                problems.append(f"{label}：table_bindings 必须映射表别名到流程表名")
             file_tables = step.params.get("file_tables", {})
             if not isinstance(file_tables, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, dict)
                                                        or not isinstance(v.get("ref"), str) or not v["ref"].strip()
                                                        for k, v in file_tables.items()):
                 problems.append(f"{label}：file_tables 必须映射流程表名到文件来源")
             elif isinstance(mapping, dict) and set(file_tables) & {v for v in mapping.values() if isinstance(v, str)}:
-                problems.append(f"{label}：文件读取表和脚本结果表重名")
+                problems.append(f"{label}：文件读取表和结果表重名")
             else:
                 for spec in file_tables.values() if isinstance(file_tables, dict) else []:
                     ref = spec["ref"]
@@ -517,7 +623,7 @@ def check_recipe(recipe: Recipe, library: FormulaLibrary) -> list[str]:
             if output in known and output not in aliases:
                 problems.append(f"{label}：输出名「{output}」和前面步骤重名")
             known.add(output)
-        if step.kind == "python":
+        if step.kind in {"python", "logic"}:
             if step.output in file_outputs or step.output in file_inputs:
                 problems.append(f"{label}：文件输出命名空间「{step.output}」重复")
             file_outputs.add(step.output)

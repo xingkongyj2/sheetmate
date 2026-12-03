@@ -182,13 +182,16 @@ def _static_tools() -> list[Tool]:
                        "split_by": {"type": ["string", "null"]}}, ["name", "source"])},
                    "expected_tables": {**_STR_LIST, "description": "人工期望结果表；省略沿用当前样例，[]明确移除样例约束"}}, ["instruction"]),
              modify, stream=_stream_revise_recipe, label=lambda a: "修订处理流程"),
-        Tool("run_recipe", "用已保存的公式、SQL、Python 或混合流程直接处理当前表和文件，不需要重新生成步骤或重写代码，输出正式结果。",
+        Tool("run_recipe", "用已保存的公式、SQL、Python、逻辑描述或混合流程处理当前表和文件，输出正式结果（逻辑描述步骤会在运行时结合本次数据灵活生成处理逻辑）。",
              _obj({"recipe_id": _STR, "inputs": {"type": "object", "description": "可选：{流程输入名: 表名或文件file_id}；键使用 get_recipe 返回的完整输入 alias；省略时优先沿用当前范围内的已有绑定，再按列或文件名匹配"},
                    "allow_repair": {"type": "boolean", "description": "出错时是否允许 AI 自动修复，默认 true"}}, ["recipe_id"]),
              modify, stream=_stream_run_recipe, label=lambda a: "执行已有流程"),
-        Tool("save_as_recipe", "仅用户明确要求保存重复流程时调用，直接保存正式流程。支持公式、SQL、Python 脚本和混合流程；保存实际执行的代码与依赖，不需要重新处理文件。"
+        Tool("save_as_recipe", "仅用户明确要求保存重复流程时调用，直接保存正式流程。支持公式、SQL、Python 脚本、逻辑描述（mode='logic'，不固化脚本/公式，每次运行时按处理描述灵活生成逻辑）和混合流程；支持配置固定或动态输出文件规则（output_file_rules）。"
              "若 build_recipe、revise_recipe 或 run_recipe 已返回 recipe_saved，则同一流程已经保存，不要再次调用本工具。保存后界面自动展示流程图，无需再调用 get_recipe。",
              _obj({"output_tables": {**_STR_LIST, "description": "可选：公式、SQL 或脚本生成的最终结果表。不填则保存指定或最近已执行流程。脚本已经把结果交付成文件（deliver_files）时，不要再把这个文件读回来的表填进来——文件本身就是输出，再填会多出第二个输出文件"}, "name": {**_STR, "description": "流程名，尽量控制在 30 字以内的名词短语（如「月度运费汇总」），不要写成一句话，不要加括号补充说明"},
+                   "mode": {"type": "string", "enum": ["fixed", "logic"], "description": "可选：fixed（默认，保存已执行的公式/SQL/脚本流程）或 logic（保存为逻辑描述流程，不固化代码，每次运行按 instruction 灵活重新生成逻辑）"},
+                   "instruction": {**_STR, "description": "mode='logic' 时必填：完整清晰的处理逻辑描述（自然语言，说明每月如何读取、处理、校验和输出）"},
+                   "output_file_rules": {"type": "array", "description": "可选：输出文件规则列表（支持固定文件名/个数或动态通配符/数量范围），例如 [{\"mode\": \"dynamic\", \"pattern\": \"*.xlsx\", \"min_count\": 1, \"max_count\": null, \"description\": \"按数据动态拆分多份 Excel\"}]", "items": {"type": "object"}},
                    "run_id": {**_STR, "description": "可选：明确指定脚本或混合流程的运行 ID，优先于 recipe_id"},
                    "recipe_id": {**_STR, "description": "可选：指定本会话已执行的流程 ID，不填用最近的"},
                    "description": {**_STR, "description": "流程说明"}}),

@@ -46,9 +46,21 @@ export function progressFlow(progress: RecipeProgress): RecipeFlowData {
       params: step.report?.params,
     })),
     outputs: snapshot?.outputs ?? (progress.outputs ?? []).map((output) => ({ name: output.sheet, source: '' })),
-    output_files: delivered.length ? delivered.map((file) => {
-      const declared = files?.find((item) => item.name === file.filename)
-      return { ...(declared ?? { name: file.filename, ref: '', source: '', sources: [] }), file_id: file.file_id, download_url: file.download_url }
-    }) : files,
+    output_files: delivered.length > 5
+      ? [{
+        ...(files?.find((item) => item.mode === 'dynamic') ?? { ref: '', source: '', sources: [] }),
+        name: `共 ${delivered.length} 个输出文件`,
+        mode: 'dynamic' as const,
+        batch_count: delivered.length,
+        batch_file_ids: delivered.map((file) => file.file_id),
+        sample_names: delivered.slice(0, 5).map((file) => file.filename),
+        sample_count: delivered.length,
+      }]
+      : delivered.length
+        ? delivered.map((file) => {
+          const declared = files?.find((item) => item.name === file.filename)
+          return { ...(declared ?? { name: file.filename, ref: '', source: '', sources: [] }), file_id: file.file_id, download_url: file.download_url }
+        })
+        : files,
   }
 }

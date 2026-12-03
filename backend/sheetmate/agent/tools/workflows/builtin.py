@@ -8,13 +8,14 @@ from typing import Any
 import pandas as pd
 from sheetmate.engine.tables.sql import sanitize_table_name
 from sheetmate.engine.tables.workspace import TableInfo
-from sheetmate.recipe.definition.compiler import compile_from_workspace
+from sheetmate.recipe.definition.compiler import build_logic_recipe, compile_from_workspace
 from sheetmate.recipe.execution.runner import InputSource, RecipeRunner, has_reviewable_output
 from sheetmate.recipe.learning.learner import InputMeta, LearnContext
 from sheetmate.recipe.learning.matcher import Candidate, match_inputs
 from sheetmate.recipe.execution.pipeline import RecipePipeline
-from sheetmate.recipe.definition.schema import Recipe
+from sheetmate.recipe.definition.schema import Recipe, RecipeInput, file_pattern_from_name
 from sheetmate.agent.tools.contracts import AgentContext, ToolResult
+from sheetmate.agent.tools.workflows.logic_executor import LLMLogicStepExecutor
 from sheetmate.agent.tools.workflows.repair import LLMStepRepairer
 from sheetmate.agent.tools.workflows.revision import RevisionStepRepairer, apply_input_changes, revision_request
 from sheetmate.agent.tools.presentation import _clip, _status_label, table_payload
@@ -132,7 +133,13 @@ def _recipe_result_text(result: dict[str, Any]) -> str:
     by_id = {s["step_id"]: s for s in result["report"]["steps"]}
     for step in recipe.ordered_steps():
         rep = by_id.get(step.id, {})
-        kind = "Python 脚本" if step.kind == "python" else "SQL" if step.kind == "sql" else "客户独有公式" if step.formula_kind == "customer" else "内置公式"
+        kind = (
+            "逻辑描述" if step.kind == "logic" else
+            "Python 脚本" if step.kind == "python" else
+            "SQL" if step.kind == "sql" else
+            "客户独有公式" if step.formula_kind == "customer" else
+            "内置公式"
+        )
         rows = f"，结果 {rep['rows_out']} 行" if rep.get("rows_out") is not None else ""
         status = {"repaired": "（自动修复过）", "failed": "（失败）", "warning": "（有提示）"}.get(rep.get("status", ""), "")
         lines.append(f"{step.id}. {step.name}［{step.formula}·{kind}］{step.description}{rows}{status}")
@@ -143,23 +150,27 @@ def _recipe_result_text(result: dict[str, Any]) -> str:
         lines.append(f"与人工结果比对：{result['verification']['summary']}")
     if result.get("file"):
         delivered_files = result["file"].get("files") or [result["file"]]
-        for item in delivered_files:
-            item_sheets = item.get("sheets") or []
-            if item_sheets:
-                sheets = "；".join(
-                    f"「{s.get('sheet', '')}」{s.get('rows', '?')} 行 × {len(s.get('columns') or [])} 列（"
-                    + "、".join(c["name"] if isinstance(c, dict) else str(c) for c in (s.get("columns") or []))
-                    + "）"
-                    for s in item_sheets
-                )
-                lines.append(f"输出文件：「{item['filename']}」（右侧可下载），包含 {sheets}")
-            else:
-                sheets = "；".join(
-                    f"「{x['sheet']}」{x['rows']} 行 × {len(x.get('columns') or [])} 列（{'、'.join(x.get('columns') or [])}）"
-                    for x in result["report"].get("outputs", [])
-                )
-                suffix = f"，包含 {sheets}" if sheets else ""
-                lines.append(f"输出文件：「{item['filename']}」（右侧可下载）{suffix}")
+        if len(delivered_files) > 8:
+            sample_names = "、".join(f"「{item['filename']}」" for item in delivered_files[:5])
+            lines.append(f"输出文件：共 {len(delivered_files)} 个（例如 {sample_names} 等，支持右侧查看或批量打包下载）")
+        else:
+            for item in delivered_files:
+                item_sheets = item.get("sheets") or []
+                if item_sheets:
+                    sheets = "；".join(
+                        f"「{s.get('sheet', '')}」{s.get('rows', '?')} 行 × {len(s.get('columns') or [])} 列（"
+                        + "、".join(c["name"] if isinstance(c, dict) else str(c) for c in (s.get("columns") or []))
+                        + "）"
+                        for s in item_sheets
+                    )
+                    lines.append(f"输出文件：「{item['filename']}」（右侧可下载），包含 {sheets}")
+                else:
+                    sheets = "；".join(
+                        f"「{x['sheet']}」{x['rows']} 行 × {len(x.get('columns') or [])} 列（{'、'.join(x.get('columns') or [])}）"
+                        for x in result["report"].get("outputs", [])
+                    )
+                    suffix = f"，包含 {sheets}" if sheets else ""
+                    lines.append(f"输出文件：「{item['filename']}」（右侧可下载）{suffix}")
     questions = recipe.metadata.get("questions") or []
     delivered = bool(result.get("file")) and result["report"].get("status") in {"success", "warning"}
     if questions and not delivered:
@@ -182,6 +193,7 @@ async def _stream_build_recipe(args: dict[str, Any], ctx: AgentContext) -> Async
         raise ValueError("没有输入表或文件：请先上传要处理的文件")
     lctx = _learn_context(ctx, requirement, {t: t for t in input_tables}, expected_tables, args.get("recipe_name"), file_inputs=file_inputs)
     pipeline = RecipePipeline(ctx.llm, ctx.library, ctx.host.pipeline_host(), repairer=LLMStepRepairer(ctx.llm),
+                              logic_executor=LLMLogicStepExecutor(ctx.llm),
                               max_rounds=ctx.verify_rounds, max_repair=ctx.max_repair)
     async for event in pipeline.build(lctx, save_recipe=ctx.save_recipe_requested):
         yield event
@@ -222,6 +234,7 @@ async def _stream_revise_recipe(args: dict[str, Any], ctx: AgentContext) -> Asyn
     lctx.protected_steps = {step.id: step.model_copy(deep=True) for step in recipe.steps if step.id in protected_ids}
     pipeline = RecipePipeline(ctx.llm, ctx.library, ctx.host.pipeline_host(),
                               repairer=RevisionStepRepairer(LLMStepRepairer(ctx.llm), revision),
+                              logic_executor=LLMLogicStepExecutor(ctx.llm),
                               max_rounds=ctx.verify_rounds, max_repair=ctx.max_repair)
     async for event in pipeline.build(lctx, base=resolved_recipe, instruction=instruction, save_recipe=ctx.save_recipe_requested):
         yield event
@@ -337,9 +350,12 @@ async def _stream_run_recipe(args: dict[str, Any], ctx: AgentContext) -> AsyncIt
     from sheetmate.agent.tools.workflows.repair import LLMStepRepairer
 
     repairer = LLMStepRepairer(ctx.llm) if args.get("allow_repair", True) else None
+    logic_executor = LLMLogicStepExecutor(ctx.llm) if ctx.llm is not None else None
     runner = RecipeRunner(recipe, ctx.library, handle.ws, field_mapping=ctx.host.field_mapping(),
                           field_mapping_authoritative=bool(getattr(ctx.host, "field_mapping_authoritative", lambda: False)()),
-                          repairer=repairer, max_repair=ctx.max_repair, run_id=handle.run_id)
+                          repairer=repairer, logic_executor=logic_executor,
+                          memory_text=ctx.host.memory_text(recipe.description or recipe.name),
+                          max_repair=ctx.max_repair, run_id=handle.run_id)
     sources = {}
     for alias, table in mapping.items():
         if next(i for i in recipe.inputs if i.alias == alias).kind == "file":
@@ -403,22 +419,69 @@ def _recipe_for_saved_outputs(ctx: AgentContext, targets: list[str]) -> Recipe |
 def _tool_save_as_recipe(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
     if ctx.save_recipe_requested is not True:
         raise ValueError("用户没有要求保存重复流程；只完成本次处理，不要主动保存或追问保存。")
-    targets = [str(t) for t in (args.get("output_tables") or [])]
-    if targets:
-        recipe = _recipe_for_saved_outputs(ctx, targets) or compile_from_workspace(
-            ctx.ws, targets, ctx.library, name=str(args.get("name") or "分析流程"), description=str(args.get("description") or ""),
-            customer_id=(ctx.customer or {}).get("id"), conversation_id=ctx.conversation_id, field_mapping=ctx.host.field_mapping(),
-            file_resolver=ctx.host.file_dependency,
+    mode = str(args.get("mode") or "fixed").strip().lower()
+    if mode == "logic" or (args.get("instruction") and not args.get("output_tables") and not args.get("run_id") and not args.get("recipe_id")):
+        instruction = str(args.get("instruction") or args.get("description") or "").strip()
+        if not instruction:
+            raise ValueError("保存逻辑描述流程时必须提供 instruction（清晰的处理逻辑描述）。")
+        raw_files = [item for item in ctx.host.list_files() if item.get("kind") == "input"]
+        recipe_inputs: list[RecipeInput] = []
+        bindings: dict[str, Any] = {}
+        seen_aliases: set[str] = set()
+        for item in raw_files[:10]:
+            alias = sanitize_table_name(item["filename"].rsplit(".", 1)[0]) or f"文件_{item['file_id']}"
+            while alias in seen_aliases:
+                alias = f"{alias}_{len(seen_aliases) + 1}"
+            seen_aliases.add(alias)
+            recipe_inputs.append(RecipeInput(
+                alias=alias,
+                kind="file",
+                description=f"来自「{item['filename']}」的完整文件",
+                file_pattern=file_pattern_from_name(item["filename"]),
+                source_file=item["filename"],
+            ))
+            bindings[alias] = {"file_id": item["file_id"]}
+        recipe = build_logic_recipe(
+            name=str(args.get("name") or "逻辑描述流程"),
+            instruction=instruction,
+            description=str(args.get("description") or ""),
+            inputs=recipe_inputs or None,
+            output_file_rules=args.get("output_file_rules"),
+            customer_id=(ctx.customer or {}).get("id"),
+            conversation_id=ctx.conversation_id,
+            field_mapping=ctx.host.field_mapping(),
+            created_by="ai",
+            input_bindings=bindings or None,
         )
     else:
-        recipe = (ctx.host.executed_recipe(str(args["run_id"])) if args.get("run_id") else
-                  ctx.host.get_recipe(str(args["recipe_id"])) if args.get("recipe_id") else ctx.host.latest_conversation_recipe())
-        if recipe is None:
-            raise ValueError("没有找到可保存的执行记录；请指定已执行的 run_id 或最终结果表。公式、SQL 和 Python 脚本均可保存。")
-    if args.get("name"):
-        recipe.name = str(args["name"])
-    if args.get("description"):
-        recipe.description = str(args["description"])
+        targets = [str(t) for t in (args.get("output_tables") or [])]
+        if targets:
+            recipe = _recipe_for_saved_outputs(ctx, targets) or compile_from_workspace(
+                ctx.ws, targets, ctx.library, name=str(args.get("name") or "分析流程"), description=str(args.get("description") or ""),
+                customer_id=(ctx.customer or {}).get("id"), conversation_id=ctx.conversation_id, field_mapping=ctx.host.field_mapping(),
+                file_resolver=ctx.host.file_dependency,
+            )
+        else:
+            recipe = (ctx.host.executed_recipe(str(args["run_id"])) if args.get("run_id") else
+                      ctx.host.get_recipe(str(args["recipe_id"])) if args.get("recipe_id") else ctx.host.latest_conversation_recipe())
+            if recipe is None:
+                raise ValueError("没有找到可保存的执行记录；请指定已执行的 run_id、最终结果表，或使用 mode='logic' 提供处理逻辑描述。")
+        if args.get("name"):
+            recipe.name = str(args["name"])
+        if args.get("description"):
+            recipe.description = str(args["description"])
+        if isinstance(args.get("output_file_rules"), list):
+            for step in reversed(recipe.ordered_steps()):
+                if step.kind in {"python", "logic"}:
+                    from sheetmate.recipe.definition.output_rules import normalize_output_file_rules
+
+                    parsed = normalize_output_file_rules(args["output_file_rules"], step_output=step.output)
+                    step.params["output_file_rules"] = [r.model_dump(mode="json") for r in parsed]
+                    step.params["output_files"] = [
+                        {"name": r.name, "ref": r.ref or f"{step.output}/{r.name}"}
+                        for r in parsed if r.mode == "fixed" and r.name
+                    ]
+                    break
     saved = ctx.host.store_recipe(recipe, note="按用户要求保存本次处理流程")
     steps = "；".join(f"{s.id}. {s.name}（{s.formula}）" for s in recipe.ordered_steps())
     return ToolResult(f"已保存流程「{recipe.name}」v{saved['version']}（recipe_id={saved['recipe_id']}），共 {len(recipe.steps)} 步：{steps}。"

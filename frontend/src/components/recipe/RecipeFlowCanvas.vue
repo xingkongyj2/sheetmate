@@ -8,7 +8,7 @@ import RecipeIcon, { type RecipeIconKind } from '@/components/brand/RecipeIcon.v
 import { formulaArt, percent, type StepState } from '@/composables/chatModel'
 import { flowInputFiles, flowOutputFiles } from '@/composables/recipeFlow'
 import type { FlowFileNode } from '@/composables/recipeFlowInteraction'
-import { recipeStepTitle, recipeToolKind, recipeToolLabel } from '@/composables/recipeTools'
+import { outputRuleSummary, recipeStepTitle, recipeToolKind, recipeToolLabel } from '@/composables/recipeTools'
 
 const props = withDefaults(
   defineProps<{
@@ -60,6 +60,7 @@ function stateIcon(id: number) {
 }
 function art(step: FlowStep): RecipeIconKind {
   const kind = recipeToolKind(step)
+  if (kind === 'logic') return 'spark'
   if (kind === 'sql') return 'sql'
   if (kind === 'python') return 'code'
   return formulaArt(step.formula, step.formula_kind) as RecipeIconKind
@@ -70,7 +71,8 @@ function stepLabel(step: FlowStep) {
 function rowsText(step?: StepState) {
   const report = step?.report
   if (!report) return ''
-  if (recipeToolKind(report) === 'python' && !report.columns?.length) return report.output_files?.length ? `${report.output_files.length} 个文件` : '处理完成'
+  const kind = recipeToolKind(report)
+  if ((kind === 'python' || kind === 'logic') && !report.columns?.length) return report.output_files?.length ? `${report.output_files.length} 个文件` : '处理完成'
   if (report.rows_out === undefined) return ''
   const first = report.rows_in ? Object.values(report.rows_in)[0] : undefined
   return first !== undefined ? `${first} → ${report.rows_out} 行` : `${report.rows_out} 行`
@@ -87,11 +89,34 @@ const inputs = computed<FlowFileNode[]>(() => {
 const outputs = computed<FlowFileNode[]>(() => {
   const files = flowOutputFiles(props.flow)
   return files.length ? files.map((file, index) => ({
-    key: `output:${index}:${file.name}`, direction: 'output', name: file.name,
+    key: `output:${index}:${file.rule_id || file.name}`, direction: 'output', name: file.name,
     aliases: [], source: file.source, sources: [...(file.sources ?? [])],
-    fileId: (file as typeof file & { file_id?: string }).file_id,
+    fileId: file.file_id,
+    mode: file.mode,
+    ruleId: file.rule_id,
+    pattern: file.pattern,
+    extensions: file.extensions ? [...file.extensions] : undefined,
+    minCount: file.min_count,
+    maxCount: file.max_count,
+    description: file.description,
+    sampleNames: file.sample_names ? [...file.sample_names] : undefined,
+    sampleCount: file.sample_count,
+    stepId: file.step_id,
+    batchCount: file.batch_count,
+    batchFileIds: file.batch_file_ids ? [...file.batch_file_ids] : undefined,
   })) : [{ key: 'output:unrecorded', direction: 'output', name: '输出文件未记录', aliases: [] }]
 })
+function outputSubtitle(file: FlowFileNode): string {
+  if (file.batchCount && file.batchCount > 1) return '点击查看或打包下载'
+  if (file.mode === 'dynamic') {
+    return outputRuleSummary({
+      mode: 'dynamic', pattern: file.pattern, extensions: file.extensions,
+      min_count: file.minCount, max_count: file.maxCount,
+      sample_names: file.sampleNames, sample_count: file.sampleCount,
+    })
+  }
+  return ''
+}
 function fileLabel(file: FlowFileNode) {
   return `查看${file.direction === 'input' ? '输入' : '输出'}文件：${file.name}${file.aliases.length ? `，包含 ${file.aliases.join('、')}` : ''}`
 }
@@ -139,6 +164,7 @@ const inputTone = computed<Tone>(() => props.flow.steps[0] ? stepTone(props.flow
           <span class="recipe-flow-file-icon flex shrink-0 items-center justify-center rounded-lg bg-paper" :class="compact ? 'size-7' : 'size-[26px]'"><Sheet class="size-4 text-[#4a4743]" /></span>
           <span class="min-w-0 leading-tight">
             <span class="recipe-flow-file-name block text-[13px] font-medium">{{ file.name }}</span>
+            <span v-if="!compact && outputSubtitle(file)" class="mt-0.5 block text-[11px] text-white/70">{{ outputSubtitle(file) }}</span>
           </span>
         </button>
       </div>
@@ -203,6 +229,7 @@ const inputTone = computed<Tone>(() => props.flow.steps[0] ? stepTone(props.flow
           <span class="flex size-[26px] shrink-0 items-center justify-center rounded-lg bg-white/14"><RecipeIcon kind="output" :size="16" bare /></span>
           <span class="min-w-0 leading-tight">
             <span class="recipe-flow-file-name block text-[13px] font-medium">{{ file.name }}</span>
+            <span v-if="!compact && outputSubtitle(file)" class="mt-0.5 block text-[11px] text-white/70">{{ outputSubtitle(file) }}</span>
           </span>
         </button>
       </div>

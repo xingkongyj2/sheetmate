@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import random
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -65,8 +66,17 @@ def _describe(mismatches: list[str], total: int) -> str:
 
 
 def file_is_openable(path: Path) -> dict[str, Any]:
-    """交付的 Excel 文件必须能被重新打开（脚本直接生成的文件也走这个检查）。"""
-    if path.suffix.lower() not in _EXCEL_SUFFIXES:
+    """交付的 Excel 或压缩包文件必须能被重新打开（脚本直接生成的文件也走这个检查）。"""
+    suffix = path.suffix.lower()
+    if suffix == ".zip":
+        try:
+            with zipfile.ZipFile(path) as archive:
+                if not any(not entry.is_dir() for entry in archive.infolist()):
+                    return _check("auto_file_openable", f"「{path.name}」可打开", "fail", "生成的压缩包为空")
+        except Exception as exc:
+            return _check("auto_file_openable", f"「{path.name}」可打开", "fail", f"生成的压缩包无法打开：{exc}")
+        return _check("auto_file_openable", f"「{path.name}」可打开", "pass")
+    if suffix not in _EXCEL_SUFFIXES:
         return _check("auto_file_openable", f"「{path.name}」可打开", "pass")
     try:
         workbook = openpyxl.load_workbook(path, read_only=True)

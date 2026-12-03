@@ -42,13 +42,20 @@ const openFilePreview = useFilePreview()
 const viewing = ref(false)
 const editing = ref(false)
 const showChecks = ref(false)
-const panel = ref<'script' | 'sql' | 'params' | 'logs' | null>(null)
+const panel = ref<'logic' | 'script' | 'sql' | 'params' | 'logs' | null>(null)
 const paramsText = ref(JSON.stringify(props.report?.params ?? props.params ?? {}, null, 2))
 const paramsError = ref('')
 
 const tool = computed(() => ({ kind: props.report?.kind ?? props.kind, formula: props.report?.formula ?? props.formula, formula_kind: props.report?.formula_kind ?? props.formulaKind }))
+const isLogic = computed(() => recipeToolKind(tool.value) === 'logic')
 const isPython = computed(() => recipeToolKind(tool.value) === 'python')
-const script = computed(() => scriptReferences(props.report?.params ?? props.params)[0])
+const logicInstruction = computed(() => {
+  const fromReport = props.report?.instruction
+  if (typeof fromReport === 'string' && fromReport.trim()) return fromReport.trim()
+  const fromParams = (props.report?.params ?? props.params)?.instruction
+  return typeof fromParams === 'string' ? fromParams.trim() : ''
+})
+const script = computed(() => scriptReferences([props.report, props.report?.params, props.params])[0])
 const code = computed(() => {
   const value = (props.report?.params ?? props.params)?.code
   return typeof value === 'string' ? value : ''
@@ -56,6 +63,7 @@ const code = computed(() => {
 const visibleParams = computed(() => {
   const params = { ...(props.report?.params ?? props.params ?? {}) }
   if (isPython.value) delete params.code
+  if (isLogic.value) delete params.instruction
   return params
 })
 
@@ -98,9 +106,10 @@ const attempts = computed(() => props.report?.attempts ?? [])
 // ---- 执行内容 ----
 const tabs = computed(() => {
   const list: { key: NonNullable<typeof panel.value>; label: string }[] = []
-  if (isPython.value && (script.value || code.value)) list.push({ key: 'script', label: 'Python 脚本' })
-  if (props.report?.sql) list.push({ key: 'sql', label: 'SQL' })
-  list.push({ key: 'params', label: isPython.value ? '输入输出绑定' : '参数' })
+  if (isLogic.value && logicInstruction.value) list.push({ key: 'logic', label: '逻辑描述' })
+  if ((isPython.value || isLogic.value) && (script.value || code.value)) list.push({ key: 'script', label: isLogic.value ? '本次生成的脚本' : 'Python 脚本' })
+  if (props.report?.sql) list.push({ key: 'sql', label: isLogic.value ? '本次生成的 SQL' : 'SQL' })
+  list.push({ key: 'params', label: isPython.value || isLogic.value ? '输入输出规则' : '参数' })
   if (props.report?.stdout || props.report?.stderr) list.push({ key: 'logs', label: '运行日志' })
   return list
 })
@@ -218,7 +227,11 @@ async function loadFull(offset: number, limit: number) {
           <button v-for="tab in tabs" :key="tab.key" type="button" role="tab" :aria-selected="openPanel === tab.key" :class="{ 'is-on': openPanel === tab.key }" @click="toggle(tab.key)">{{ tab.label }}</button>
         </div>
 
-        <div v-if="openPanel === 'script'" class="mt-3">
+        <div v-if="openPanel === 'logic'" class="mt-3 space-y-2">
+          <div class="whitespace-pre-wrap rounded-xl bg-paper p-3.5 text-[13px] leading-6 text-ink">{{ logicInstruction }}</div>
+          <p v-if="report?.generated_explanation" class="text-xs leading-5 text-mute">本次动态生成思路：{{ report.generated_explanation }}</p>
+        </div>
+        <div v-else-if="openPanel === 'script'" class="mt-3">
           <ScriptFile v-if="script" :script="script" />
           <pre v-else class="code">{{ code }}</pre>
         </div>

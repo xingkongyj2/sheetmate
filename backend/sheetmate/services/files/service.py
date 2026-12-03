@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -155,16 +156,11 @@ def _is_run_scoped(db: Session, run_id: str | None) -> bool:
     return run.kind == "replay" or (run.validation or {}).get("scope") == RUN_SCOPE
 
 
-def unique_filename(db: Session, filename: str, *, customer_id: str | None = None,
-                    conversation_id: str | None = None, user_id: int | None = None,
-                    exclude_file_id: str | None = None, only_kind: str | None = None,
-                    run_id: str | None = None, intermediate: bool = False) -> str:
-    """当前可见范围内重名时，在扩展名前依次追加（1）、（2），不覆盖原文件。
-
-    only_kind 给出时只和这一类文件比较：交付文件只看有没有重名的交付文件，和输入文件同名不算重名。
-    run_id 指向独立空间的单次流程执行时，仅在该次执行内部查重，不与客户/聊天的文件区互相加后缀。"""
-    name = safe_filename(filename)
-    # 会话或单次执行在同一个事务里可登记多个结果，先刷入前面的记录，后面的文件名才能正确顺延。
+def occupied_filenames(db: Session, *, customer_id: str | None = None,
+                       conversation_id: str | None = None, user_id: int | None = None,
+                       exclude_file_id: str | None = None, only_kind: str | None = None,
+                       run_id: str | None = None, intermediate: bool = False) -> set[str]:
+    """查询当前查重范围内已被占用的文件名集合（小写），供批量登记复用避免 O(N^2) 查询。"""
     db.flush()
     if run_id and _is_run_scoped(db, run_id):
         parts = [FileRecord.run_id == run_id, current_file_condition()]
@@ -178,8 +174,25 @@ def unique_filename(db: Session, filename: str, *, customer_id: str | None = Non
                                        exclude_file_id=exclude_file_id)
     if only_kind:
         condition = and_(condition, FileRecord.kind == only_kind)
-    occupied = {item.casefold() for item in db.scalars(select(FileRecord.filename).where(condition))}
-    if name.casefold() not in occupied:
+    return {item.casefold() for item in db.scalars(select(FileRecord.filename).where(condition))}
+
+
+def unique_filename(db: Session, filename: str, *, customer_id: str | None = None,
+                    conversation_id: str | None = None, user_id: int | None = None,
+                    exclude_file_id: str | None = None, only_kind: str | None = None,
+                    run_id: str | None = None, intermediate: bool = False,
+                    occupied: set[str] | None = None) -> str:
+    """当前可见范围内重名时，在扩展名前依次追加（1）、（2），不覆盖原文件。
+
+    only_kind 给出时只和这一类文件比较：交付文件只看有没有重名的交付文件，和输入文件同名不算重名。
+    run_id 指向独立空间的单次流程执行时，仅在该次执行内部查重，不与客户/聊天的文件区互相加后缀。"""
+    name = safe_filename(filename)
+    taken = occupied if occupied is not None else occupied_filenames(
+        db, customer_id=customer_id, conversation_id=conversation_id, user_id=user_id,
+        exclude_file_id=exclude_file_id, only_kind=only_kind, run_id=run_id, intermediate=intermediate,
+    )
+    if name.casefold() not in taken:
+        taken.add(name.casefold())
         return name
     suffix = Path(name).suffix
     stem = name[:-len(suffix)] if suffix else name
@@ -189,7 +202,8 @@ def unique_filename(db: Session, filename: str, *, customer_id: str | None = Non
     while True:
         addition = f"（{number}）"
         candidate = f"{stem[:120 - len(addition) - len(suffix)]}{addition}{suffix}"
-        if candidate.casefold() not in occupied:
+        if candidate.casefold() not in taken:
+            taken.add(candidate.casefold())
             return candidate
         number += 1
 
@@ -253,22 +267,27 @@ def save_upload(
 
 def register_output(db: Session, *, path: Path, filename: str, customer_id: str | None, conversation_id: str | None,
                     run_id: str | None, user_id: int | None, delivery_status: str = "final",
-                    sheets: list[SheetData] | None = None) -> FileRecord:
-    """登记系统生成的结果文件。sheets 为调用方刚读取的同一文件内容时可避免重复解析。
+                    sheets: list[SheetData] | None = None, occupied: set[str] | None = None,
+                    profile: dict[str, Any] | None = None) -> FileRecord:
+    """登记系统生成的结果文件。sheets 或 profile 为调用方在事务外预解析的结果时可避免重复解析与长时间占用数据库写锁。
 
     结果文件和上传的文件一样，存下来的一直是令牌版（AI 和工具处理的就是令牌版数据）：这里不还原，
     查看（聊天页、文件页）看到的都是令牌，只有下载时才自动换回真实值（见 api/files 的 download）。"""
-    try:
-        profile = profile_file(path, sheets=sheets)
-    except ReadError:
-        profile = {}
+    if profile is not None:
+        profile = dict(profile)
+    else:
+        try:
+            profile = profile_file(path, sheets=sheets)
+        except ReadError:
+            profile = {}
     profile["original_filename"] = filename
     profile["delivery_status"] = delivery_status
     profile["intermediate"] = delivery_status == "intermediate"
     # 交付文件只在交付文件之间查重：和输入同名（比如在空白模板副本上填好的结果）不加序号；
     # 独立空间的单次流程执行仅在本次执行内查重，不与客户/聊天的文件区互相加（1）。
     name = unique_filename(db, filename, customer_id=customer_id, conversation_id=conversation_id, user_id=user_id,
-                           only_kind="output", run_id=run_id, intermediate=delivery_status == "intermediate")
+                           only_kind="output", run_id=run_id, intermediate=delivery_status == "intermediate",
+                           occupied=occupied)
     record = FileRecord(
         id=f"f_{uuid.uuid4().hex[:10]}", customer_id=customer_id, conversation_id=conversation_id, run_id=run_id,
         filename=name, stored_path=str(path), size=path.stat().st_size, kind="output",
@@ -287,6 +306,20 @@ def profile_file(path: Path, *, sheets: list[SheetData] | None = None) -> dict[s
     """文件画像（不含数据预览，预览按需读取）。sheets 为已读取的同一文件内容时不再重复解析。"""
     if path.suffix.lower() in IMAGE_SUFFIXES:
         return {**image_profile(path), FILE_VERSION_KEY: file_version(path)}
+    if path.suffix.lower() == ".zip":
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ReadError(f"压缩包「{path.name}」无法读取") from exc
+        return {
+            "archive": True,
+            "file_only": True,
+            "sheets": [],
+            "entry_count": len(names),
+            "entries": names[:100],
+            FILE_VERSION_KEY: file_version(path),
+        }
     try:
         sheets = sheets if sheets is not None else _read_file_copy(path)
     except ReadError as exc:
@@ -331,8 +364,10 @@ def read_file_sheets(path: Path) -> list[SheetData]:
 
 
 def file_dict(record: FileRecord) -> dict[str, Any]:
-    sheets = (record.profile or {}).get("sheets", [])
-    image_type = (record.profile or {}).get("media_type")
+    profile = record.profile or {}
+    sheets = profile.get("sheets", [])
+    image_type = profile.get("media_type")
+    is_archive = bool(profile.get("archive")) or Path(record.filename).suffix.lower() == ".zip"
     return {
         "file_id": record.id,
         "filename": record.filename,
@@ -353,11 +388,13 @@ def file_dict(record: FileRecord) -> dict[str, Any]:
         "preview_url": f"/api/files/{record.id}/image" if image_type in {
             "image/png", "image/jpeg", "image/webp", "image/gif",
         } else None,
-        "intermediate": bool((record.profile or {}).get("intermediate")),
-        "delivery_status": (record.profile or {}).get("delivery_status"),
-        "superseded_by_file_ids": (record.profile or {}).get("superseded_by_file_ids", []),
-        "step_id": (record.profile or {}).get("step_id"),
-        "step_name": (record.profile or {}).get("step_name"),
+        "archive": is_archive,
+        **({"entry_count": profile.get("entry_count")} if profile.get("entry_count") is not None else {}),
+        "intermediate": bool(profile.get("intermediate")),
+        "delivery_status": profile.get("delivery_status"),
+        "superseded_by_file_ids": profile.get("superseded_by_file_ids", []),
+        "step_id": profile.get("step_id"),
+        "step_name": profile.get("step_name"),
     }
 
 
@@ -445,6 +482,7 @@ def file_media_type(record: FileRecord) -> str:
         ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
         ".xls": "application/vnd.ms-excel",
         ".csv": "text/csv",
+        ".zip": "application/zip",
     }.get(Path(record.filename).suffix.lower(), "application/octet-stream")
 
 
@@ -750,6 +788,8 @@ def preview(record: FileRecord, sheet: str | None = None, offset: int = 0, limit
     source = path or Path(record.stored_path)
     if source.suffix.lower() in IMAGE_SUFFIXES:
         raise ServiceError("图片不支持表格预览，请使用图片预览")
+    if source.suffix.lower() == ".zip":
+        raise ServiceError("压缩包不支持表格预览，请直接下载查看")
     sheets = _read_file_copy(source)
     chosen = next((s for s in sheets if s.name == sheet), sheets[0]) if sheet else sheets[0]
     part = chosen.df.iloc[offset : offset + limit]
@@ -877,3 +917,47 @@ def load_into_workspace(ws: Workspace, record: FileRecord, *, path: Path | None 
 def export_tables(ws: Workspace, sheets: list[tuple[str, str]], path: Path) -> list[dict[str, Any]]:
     specs = [SheetSpec(name=sheet_name or table, df=ws.df(table)) for table, sheet_name in sheets]
     return write_excel(path, specs)
+
+
+_PRECOMPRESSED_SUFFIXES = {".xlsx", ".xlsm", ".zip", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def build_download_zip(entries: list[tuple[str, str, Path]]) -> Path:
+    """将多个结果文件打包为临时 zip（逐个先按脱敏规则还原真实内容），供批量下载。"""
+    import secrets
+    from sheetmate.services.privacy.workspace import restored_download
+
+    folder = settings.data_dir / "privacy" / "downloads"
+    folder.mkdir(parents=True, exist_ok=True)
+    archive_path = folder / f"batch_{secrets.token_hex(8)}.zip"
+    used: set[str] = set()
+    try:
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for file_id, filename, stored_path in entries:
+                safe_name = safe_filename(filename)
+                arcname = safe_name
+                if arcname.casefold() in used:
+                    suffix = Path(safe_name).suffix
+                    stem = safe_name[:-len(suffix)] if suffix else safe_name
+                    number = 1
+                    while True:
+                        addition = f"（{number}）"
+                        candidate = f"{stem[:120 - len(addition) - len(suffix)]}{addition}{suffix}"
+                        if candidate.casefold() not in used:
+                            arcname = candidate
+                            break
+                        number += 1
+                used.add(arcname.casefold())
+                source_path, temporary = restored_download(stored_path, file_id)
+                try:
+                    compression = (zipfile.ZIP_STORED
+                                   if Path(arcname).suffix.lower() in _PRECOMPRESSED_SUFFIXES
+                                   else zipfile.ZIP_DEFLATED)
+                    archive.write(source_path, arcname=arcname, compress_type=compression)
+                finally:
+                    if temporary:
+                        source_path.unlink(missing_ok=True)
+    except BaseException:
+        archive_path.unlink(missing_ok=True)
+        raise
+    return archive_path

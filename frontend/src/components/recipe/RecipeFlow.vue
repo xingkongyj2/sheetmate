@@ -165,12 +165,22 @@ const fsFlow = computed<RecipeFlowData>(() => {
     byFile.set(groupKey, existing)
   }
   const inputFiles = byFile.size ? [...byFile.values()] : base.input_files
-  const outputFiles = item.files.length
-    ? item.files.map((file) => {
-      const declared = base.output_files?.find((o) => o.name === file.filename)
-      return { ...(declared ?? { name: file.filename, ref: '', source: '', sources: [] }), name: file.filename, file_id: file.file_id, download_url: file.download_url }
-    })
-    : base.output_files?.map((o) => ({ ...o, file_id: undefined, download_url: undefined }))
+  const outputFiles = item.files.length > 5
+    ? [{
+      ...(base.output_files?.find((o) => o.mode === 'dynamic') ?? { ref: '', source: '', sources: [] }),
+      name: `共 ${item.files.length} 个输出文件`,
+      mode: 'dynamic' as const,
+      batch_count: item.files.length,
+      batch_file_ids: item.files.map((file) => file.file_id),
+      sample_names: item.files.slice(0, 5).map((file) => file.filename),
+      sample_count: item.files.length,
+    }]
+    : item.files.length
+      ? item.files.map((file) => {
+        const declared = base.output_files?.find((o) => o.name === file.filename)
+        return { ...(declared ?? { name: file.filename, ref: '', source: '', sources: [] }), name: file.filename, file_id: file.file_id, download_url: file.download_url }
+      })
+      : base.output_files?.map((o) => ({ ...o, file_id: undefined, download_url: undefined }))
   return { ...base, input_files: inputFiles, output_files: outputFiles }
 })
 const fsContext = computed<RecipeFlowContext>(() => {
@@ -359,7 +369,7 @@ function selectStep(id: number) {
 function selectFile(file: FlowFileNode) {
   selection.value = { kind: 'file', file }
 }
-async function editFlow(operation: RecipeEditRequest['operation'] = 'modify', target = recipeEditTarget(selection.value), focus?: 'sql' | 'python' | 'formula' | 'name') {
+async function editFlow(operation: RecipeEditRequest['operation'] = 'modify', target = recipeEditTarget(selection.value), focus?: 'sql' | 'python' | 'formula' | 'logic' | 'name') {
   const busy = fullscreen.value ? fsRunning.value : running.value
   if (!canEdit.value || busy || openingEdit.value) return
   openingEdit.value = true
@@ -769,12 +779,12 @@ onBeforeUnmount(() => {
                 @pointerdown="startSideResize" @pointermove="moveSideResize" @pointerup="endSideResize" @pointercancel="endSideResize" @keydown="keySideResize" @dblclick="resetSideWidth"
               />
               <aside class="flow-side-panel app-panel" aria-label="节点详情">
-                <RecipeFlowInspector v-if="selection" :selection="selection" :flow="fsFlow" :states="fsStates" :context="fsContext" :recipe="fsContext.recipe" :files="fsContext.files" :editable="canEdit && !fsRunning && !openingEdit" @edit="(operation, options) => editFlow(operation, undefined, options?.focus)" @close="selection = null" @preview="openFilePreview" />
+                <RecipeFlowInspector v-if="selection" :selection="selection" :flow="fsFlow" :states="fsStates" :context="fsContext" :recipe="fsContext.recipe" :files="fsContext.files" :editable="canEdit && !fsRunning && !openingEdit" @edit="(operation, options) => editFlow(operation, undefined, options?.focus)" @changed="emit('changed')" @close="selection = null" @preview="openFilePreview" />
               </aside>
             </div>
           </div>
         </template>
-        <RecipeFlowInspector v-else-if="selection" :selection="selection" :flow="shownFlow" :states="states" :context="context" :recipe="context.recipe" :files="context.files" :editable="canEdit && !running && !openingEdit" @edit="(operation, options) => editFlow(operation, undefined, options?.focus)" @close="closeDialog" @preview="openFilePreview" />
+        <RecipeFlowInspector v-else-if="selection" :selection="selection" :flow="shownFlow" :states="states" :context="context" :recipe="context.recipe" :files="context.files" :editable="canEdit && !running && !openingEdit" @edit="(operation, options) => editFlow(operation, undefined, options?.focus)" @changed="emit('changed')" @close="closeDialog" @preview="openFilePreview" />
       </section>
     </div>
   </Teleport>

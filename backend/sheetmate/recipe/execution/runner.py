@@ -44,7 +44,14 @@ from sheetmate.engine.workbooks.template_writer import (
 from sheetmate.engine.tables.workspace import Workspace, validated_row_lineage
 from sheetmate.engine.workbooks.atomic import atomic_path
 from sheetmate.engine.workbooks.writer import SheetSpec, write_excel
+from sheetmate.recipe.definition.output_rules import (
+    OutputFileRule,
+    evaluate_output_file_rules,
+    has_explicit_output_rules,
+    step_output_file_rules,
+)
 from sheetmate.recipe.definition.schema import (
+    LOGIC_FORMULA_ID,
     REMOVED_OUTPUT_REFS,
     OutputSheet,
     Recipe,
@@ -118,6 +125,33 @@ class StepRepairer(Protocol):
         """返回修好的步骤（可以换公式），修不了返回 None。"""
 
 
+@dataclass
+class LogicContext:
+    """运行时把「逻辑描述」步骤与本次真实输入交给 AI 动态生成可执行逻辑。"""
+
+    recipe: Recipe
+    step: RecipeStep
+    instruction: str
+    tables_text: str
+    files_text: str
+    input_tables: list[str]
+    input_files: dict[str, Path]
+    output_rules: list[OutputFileRule]
+    expected_output_tables: dict[str, str]
+    field_mapping: dict[str, list[str]]
+    memory_text: str
+    library: FormulaLibrary
+    attempt: int = 1
+    history: list[dict[str, Any]] = field(default_factory=list)
+    error: str = ""
+    script_stderr: str = ""
+
+
+class LogicStepExecutor(Protocol):
+    async def generate(self, ctx: LogicContext) -> RecipeStep:
+        """按本次输入与逻辑描述动态生成可执行步骤（python / sql / formula）。"""
+
+
 def _same_step_content(left: RecipeStep, right: RecipeStep) -> bool:
     """两个步骤的执行内容完全一样：同一个公式、同样的参数（脚本按内容登记，内容一样 script_id 就一样）、同样的断言。"""
     return (left.formula == right.formula and left.kind == right.kind and left.params == right.params
@@ -142,6 +176,8 @@ class RecipeRunner:
         field_mapping: dict[str, list[str]] | None = None,
         field_mapping_authoritative: bool = False,
         repairer: StepRepairer | None = None,
+        logic_executor: LogicStepExecutor | None = None,
+        memory_text: str = "",
         max_repair: int = 3,
         run_id: str = "",
         artifact_dir: Path | None = None,
@@ -155,6 +191,8 @@ class RecipeRunner:
                     for standard, aliases in recipe.field_mapping.items() if normalize_name(standard) not in reserved}
         self.field_mapping = dict(field_mapping or {}) if field_mapping_authoritative else {**fallback, **(field_mapping or {})}
         self.repairer = repairer
+        self.logic_executor = logic_executor
+        self.memory_text = memory_text
         self.max_repair = max_repair
         self.recipe_changed = False
         self.input_frames: dict[str, pd.DataFrame] = {}
@@ -168,6 +206,7 @@ class RecipeRunner:
         self._cancel_event = threading.Event()
         self._script_results: dict[int, ScriptResult] = {}
         self._pending_python: dict[int, dict[str, Any]] = {}
+        self._logic_generated: dict[int, RecipeStep] = {}
         self.delivery_contract = delivery_contract or {}
         self.report: dict[str, Any] = {
             "run_id": run_id,
@@ -271,7 +310,14 @@ class RecipeRunner:
                 written = await self._in_worker(self.write_outputs, output_path, outputs) if outputs else []
                 self.report["outputs"] = written
                 contract_checks = self._delivery_contract_checks()
-                intentionally_empty = not outputs and bool(self.recipe.metadata.get("explicit_outputs")) and not self.recipe.flow()["output_files"]
+                allows_zero_files = self._allows_zero_output_files()
+                intentionally_empty = (
+                    not outputs
+                    and (
+                        (bool(self.recipe.metadata.get("explicit_outputs")) and not self.recipe.flow()["output_files"])
+                        or allows_zero_files
+                    )
+                )
                 if not outputs:
                     deliveries = self._delivery_files()
                     if not deliveries and not intentionally_empty and not contract_checks:
@@ -460,14 +506,40 @@ class RecipeRunner:
                     sheet = read_sheet(path, spec.get("sheet"), header_hint=spec.get("header"))
                     self._record_file_table_source(target, path, sheet)
 
-    def _delivery_files(self) -> list[dict[str, Any]]:
+    def _consumed_refs(self) -> set[str]:
         steps = self.recipe.ordered_steps()
         consumed = {ref for step in steps for ref in step_file_refs(step)}
         for index, step in enumerate(steps):
             downstream = {ref for later in steps[index + 1:] for ref in step_table_refs(later, self.library)}
             consumed.update(spec["ref"] for table, spec in step.params.get("file_tables", {}).items() if table in downstream)
-        intermediate_exports = {step.id for step in steps[:-1] if step.params.get("workbook_export") is not None}
         consumed.update(self.recipe.metadata.get(REMOVED_OUTPUT_REFS) or [])  # 用户已从流程中删除的输出
+        return consumed
+
+    def _allows_zero_output_files(self) -> bool:
+        """若所有声明输出文件规则的步骤都明确允许 0 个文件（min_count == 0），且无其他表输出，则 0 文件不算缺失。"""
+        steps = [s for s in self.recipe.ordered_steps() if s.kind in {"python", "logic"}]
+        if not steps or self.recipe.output_spec:
+            return False
+        consumed = self._consumed_refs()
+        saw_rule = False
+        for step in steps:
+            if not has_explicit_output_rules(step.params):
+                if step.kind == "logic" and not step.params.get("output_files"):
+                    saw_rule = True
+                    continue
+                return False
+            rules = step_output_file_rules(step.output, step.params, consumed_refs=consumed, include_legacy_fixed=True)
+            if not rules:
+                continue
+            saw_rule = True
+            if any(rule.min_count > 0 for rule in rules):
+                return False
+        return saw_rule
+
+    def _delivery_files(self) -> list[dict[str, Any]]:
+        steps = self.recipe.ordered_steps()
+        consumed = self._consumed_refs()
+        intermediate_exports = {step.id for step in steps[:-1] if step.params.get("workbook_export") is not None}
         return [dict(item) for item in self.report["artifacts"]
                 if item["ref"] not in consumed and item["step_id"] not in intermediate_exports]
 
@@ -480,7 +552,7 @@ class RecipeRunner:
             # recipe each round because refinement may change its declarations.
             generated = {item["ref"] for item in deliveries}
             missing = [item for item in self.recipe.flow()["output_files"]
-                       if item.get("ref") and item["ref"] not in generated]
+                       if item.get("ref") and item.get("mode") != "dynamic" and item["ref"] not in generated]
             if missing:
                 checks.append({"rule_id": "revision_declared_files", "rule_type": "output_contract",
                                "description": "实际生成声明的输出文件", "status": "fail", "severity": "error",
@@ -488,6 +560,11 @@ class RecipeRunner:
                                "message": "本次新增或修改的流程声明了尚未实际生成的最终输出文件："
                                           + "、".join(item["ref"] for item in missing)
                                           + "；请修改生成代码和 deliver_files，并完整重跑后交付。"})
+            # 动态输出规则也按规则契约核对（不要求写死字面文件名）
+            for rule_check in evaluate_output_file_rules(self.recipe.ordered_steps(), deliveries,
+                                                         consumed_refs=self._consumed_refs()):
+                if rule_check["status"] == "fail":
+                    checks.append({**rule_check, "rule_type": "output_contract"})
         for selected in self.delivery_contract.get("removed_files", []):
             retained = set(selected.get("retained_refs", []))
             unexpected = [item for item in deliveries
@@ -613,6 +690,10 @@ class RecipeRunner:
     # ------------------------------------------------------------------
 
     async def _run_step(self, step: RecipeStep) -> AsyncIterator[dict[str, Any]]:
+        if step.kind == "logic":
+            async for event in self._run_logic_step(step):
+                yield event
+            return
         if step.kind == "python":
             step.params = script_params(step.params, title=step.name)
         formula_name = self._formula_name(step.formula)
@@ -686,6 +767,267 @@ class RecipeRunner:
             item["status"] = "warning" if not repaired else item["status"]
         self.report["steps"].append(item)
         yield {"type": "recipe_step_done", **item}
+
+    def _resolve_logic_inputs(self, step: RecipeStep) -> tuple[list[str], dict[str, str], dict[str, Path]]:
+        """为逻辑描述步骤收集当前步骤可见的工作区表与可用文件。"""
+        explicit_tables = step_table_refs(step, self.library)
+        available_tables = explicit_tables if explicit_tables else [info.name for info in self.ws.list_tables()]
+        available_files_pool = {**self._file_inputs, **{item["ref"]: Path(item["path"]) for item in self.report["artifacts"]}}
+        declared_files = step.params.get("input_files") if isinstance(step.params.get("input_files"), dict) else {}
+        if declared_files:
+            file_ref_map = {str(alias): str(ref) for alias, ref in declared_files.items()}
+        else:
+            file_ref_map = {alias: alias for alias in available_files_pool}
+        resolved_files: dict[str, Path] = {}
+        for alias, ref in file_ref_map.items():
+            path = available_files_pool.get(ref)
+            if path is not None and path.is_file():
+                resolved_files[alias] = path
+        return available_tables, file_ref_map, resolved_files
+
+    def _files_text(self, files: dict[str, Path]) -> str:
+        """为逻辑描述步骤生成本次可用文件的结构与样例摘要（已按脱敏副本读取）。"""
+        if not files:
+            return "（没有额外原始文件输入）"
+        lines: list[str] = []
+        for alias, path in files.items():
+            suffix = path.suffix.lower()
+            header = f"- 文件别名「{alias}」：{path.name}"
+            if suffix in {".xlsx", ".xlsm", ".xls", ".csv"}:
+                try:
+                    sheets = read_workbook(path)
+                    sheet_parts = []
+                    for sheet in sheets[:6]:
+                        cols = "、".join(str(c) for c in sheet.df.columns[:25])
+                        sample = frame_to_text(sheet.df, limit=5) if len(sheet.df) else "（空表）"
+                        sheet_parts.append(
+                            f"  · 工作表「{sheet.name}」：{len(sheet.df)} 行 × {len(sheet.df.columns)} 列 | 列：{cols}\n{sample}"
+                        )
+                    if len(sheets) > 6:
+                        sheet_parts.append(f"  · 其余 {len(sheets) - 6} 个工作表已省略")
+                    lines.append(header + "\n" + "\n".join(sheet_parts))
+                    continue
+                except Exception as exc:
+                    lines.append(f"{header}（预览结构失败：{exc}；可在 Python 中直接通过 files[{alias!r}] 读取）")
+                    continue
+            lines.append(f"{header}（可通过 files[{alias!r}] 读取）")
+        return "\n".join(lines)
+
+    async def _run_logic_step(self, step: RecipeStep) -> AsyncIterator[dict[str, Any]]:
+        """执行「逻辑描述」步骤：每次运行按当前真实输入动态生成并执行处理逻辑，不覆写原流程中的逻辑描述。"""
+        instruction = str(step.params.get("instruction") or step.description or "").strip()
+        yield {
+            "type": "recipe_step_start",
+            "step_id": step.id,
+            "name": step.name,
+            "formula": LOGIC_FORMULA_ID,
+            "kind": "logic",
+            "formula_name": "逻辑描述",
+            "description": step.description,
+            "instruction": instruction,
+        }
+        started = time.perf_counter()
+        attempts: list[dict[str, Any]] = []
+        available_tables, file_ref_map, resolved_files = self._resolve_logic_inputs(step)
+        output_rules = step_output_file_rules(step.output, step.params, consumed_refs=self._consumed_refs(),
+                                              include_legacy_fixed=True)
+        expected_output_tables = (
+            dict(step.params.get("output_tables"))
+            if isinstance(step.params.get("output_tables"), dict)
+            else {}
+        )
+        if not instruction:
+            attempts.append({"attempt": 1, "formula": LOGIC_FORMULA_ID, "params": {}, "error": "逻辑描述步骤缺少处理说明（instruction）"})
+            self._record_failure(step, step, attempts, started)
+            yield {"type": "recipe_step_error", "step_id": step.id, "error": attempts[-1]["error"], "attempt": 1}
+            yield {"type": "_step_failed"}
+            return
+        if self.logic_executor is None:
+            err = "「逻辑描述」步骤需要在运行时由 AI 根据本次输入动态生成处理逻辑，当前未配置可用模型。"
+            attempts.append({"attempt": 1, "formula": LOGIC_FORMULA_ID, "params": {}, "error": err})
+            self._record_failure(step, step, attempts, started)
+            yield {"type": "recipe_step_error", "step_id": step.id, "error": err, "attempt": 1}
+            yield {"type": "_step_failed"}
+            return
+
+        tables_text = self._tables_text(step)
+        files_text = await self._in_worker(self._files_text, resolved_files)
+        last_error = ""
+        last_stderr = ""
+        generated: RecipeStep | None = None
+        outcome: StepOutcome | None = None
+        assertions: list[dict[str, Any]] = []
+
+        for attempt_no in range(1, self.max_repair + 2):
+            if attempt_no == 1:
+                yield {"type": "recipe_thinking",
+                       "message": f"正在按第 {step.id} 步「{step.name}」的逻辑描述分析本次输入并动态生成处理方案…"}
+            else:
+                yield {"type": "recipe_repair", "step_id": step.id, "attempt": attempt_no - 1, "status": "trying"}
+            lctx = LogicContext(
+                recipe=self.recipe,
+                step=step,
+                instruction=instruction,
+                tables_text=tables_text,
+                files_text=files_text,
+                input_tables=available_tables,
+                input_files=resolved_files,
+                output_rules=output_rules,
+                expected_output_tables=expected_output_tables,
+                field_mapping=self.field_mapping,
+                memory_text=self.memory_text,
+                library=self.library,
+                attempt=attempt_no,
+                history=list(attempts),
+                error=last_error,
+                script_stderr=last_stderr,
+            )
+            try:
+                candidate = await self.logic_executor.generate(lctx)
+                candidate = self._prepare_logic_candidate(step, candidate, available_tables, file_ref_map, expected_output_tables)
+                if attempt_no > 1:
+                    yield {
+                        "type": "recipe_repair",
+                        "step_id": step.id,
+                        "attempt": attempt_no - 1,
+                        "status": "retry",
+                        "explanation": candidate.explanation or "已按报错重新生成处理逻辑",
+                        "formula": candidate.formula,
+                        "params": candidate.params,
+                    }
+                outcome = await self._in_worker(self._execute, candidate)
+                assertions = self._check_assertions(step, outcome)
+                failed_assertions = [a for a in assertions if a["status"] == "fail" and a["severity"] == "error"]
+                if failed_assertions:
+                    raise _AssertionFailure([a["message"] for a in failed_assertions])
+                # 同步核对本步声明的输出文件规则，不满足时直接在重试轮内修正。
+                if has_explicit_output_rules(step.params):
+                    pending = self._pending_python.get(step.id)
+                    produced = list(pending["artifacts"]) if pending else []
+                    rule_checks = evaluate_output_file_rules([step], produced, consumed_refs=self._consumed_refs(), step_id=step.id)
+                    failed_rules = [c["message"] for c in rule_checks if c["status"] == "fail"]
+                    if failed_rules:
+                        raise _AssertionFailure(failed_rules)
+                generated = candidate
+                break
+            except Exception as exc:
+                await self._in_worker(self._discard_python, step.id)
+                last_error = str(exc) or type(exc).__name__
+                script_result = self._script_results.get(step.id)
+                last_stderr = script_result.stderr[-8000:] if script_result is not None else ""
+                attempts.append({
+                    "attempt": attempt_no,
+                    "formula": candidate.formula if "candidate" in locals() and isinstance(candidate, RecipeStep) else LOGIC_FORMULA_ID,
+                    "params": candidate.params if "candidate" in locals() and isinstance(candidate, RecipeStep) else {},
+                    "error": last_error,
+                    **({"stderr": last_stderr} if last_stderr else {}),
+                })
+                yield {"type": "recipe_step_error", "step_id": step.id, "error": last_error, "attempt": attempt_no}
+                if attempt_no > self.max_repair:
+                    self._record_failure(step, step, attempts, started)
+                    yield {"type": "recipe_repair", "step_id": step.id, "attempt": attempt_no - 1, "status": "gave_up"}
+                    yield {"type": "_step_failed"}
+                    return
+
+        assert generated is not None and outcome is not None
+        if generated.kind == "python":
+            self._commit_python(step.id)
+        self._logic_generated[step.id] = generated
+        item = self._logic_step_report(step, generated, outcome, assertions, attempts, started)
+        try:
+            item["output_files"] = [*item.get("output_files", []),
+                                    *await self._in_worker(self._snapshot_step_tables, generated)]
+        except Exception as exc:
+            item["warnings"].append(f"过程文件归档失败：{exc}")
+            item["status"] = "warning"
+        self.report["steps"].append(item)
+        yield {"type": "recipe_step_done", **item}
+
+    def _prepare_logic_candidate(
+        self,
+        step: RecipeStep,
+        candidate: RecipeStep,
+        available_tables: list[str],
+        file_ref_map: dict[str, str],
+        expected_output_tables: dict[str, str],
+    ) -> RecipeStep:
+        """规范化动态生成的候选步骤，保证输入绑定合法且不污染原逻辑描述步骤。"""
+        params = dict(candidate.params or {})
+        kind = candidate.kind
+        if kind == "logic":
+            raise ValueError("逻辑描述执行器必须返回具体的可执行步骤（python、sql 或 formula），不能返回 logic")
+        if kind == "python":
+            if "input_tables" not in params or not isinstance(params.get("input_tables"), list):
+                params["input_tables"] = list(available_tables)
+            else:
+                params["input_tables"] = [name for name in params["input_tables"] if name in available_tables]
+            raw_files = params.get("input_files")
+            if isinstance(raw_files, dict) and raw_files:
+                normalized_files: dict[str, str] = {}
+                for alias, ref in raw_files.items():
+                    if ref in file_ref_map:
+                        normalized_files[str(alias)] = file_ref_map[str(ref)]
+                    elif ref in file_ref_map.values():
+                        normalized_files[str(alias)] = str(ref)
+                    elif alias in file_ref_map:
+                        normalized_files[str(alias)] = file_ref_map[str(alias)]
+                params["input_files"] = normalized_files or dict(file_ref_map)
+            else:
+                params["input_files"] = dict(file_ref_map)
+            if expected_output_tables:
+                params["output_tables"] = dict(expected_output_tables)
+            elif "output_tables" not in params:
+                params["output_tables"] = {}
+            params = script_params(params, title=step.name)
+        return candidate.model_copy(update={
+            "id": step.id,
+            "name": step.name,
+            "output": step.output,
+            "params": params,
+        })
+
+    def _logic_step_report(
+        self,
+        step: RecipeStep,
+        generated: RecipeStep,
+        outcome: StepOutcome,
+        assertions: list[dict[str, Any]],
+        attempts: list[dict[str, Any]],
+        started: float,
+    ) -> dict[str, Any]:
+        warnings = list(outcome.warnings) + [a["message"] for a in assertions if a["status"] == "fail"]
+        instruction = str(step.params.get("instruction") or step.description or "").strip()
+        extra: dict[str, Any] = {}
+        if generated.kind == "python":
+            extra = self._script_report(generated)
+        return {
+            "step_id": step.id,
+            "name": step.name,
+            "kind": "logic",
+            "formula": LOGIC_FORMULA_ID,
+            "formula_name": "逻辑描述",
+            "formula_kind": "builtin",
+            "description": step.description or outcome.description,
+            "instruction": instruction,
+            "generated_kind": generated.kind,
+            "generated_formula": generated.formula,
+            "generated_explanation": generated.explanation,
+            "status": "repaired" if attempts else ("warning" if warnings else "success"),
+            "output": step.output,
+            "rows_in": outcome.rows_in,
+            "rows_out": outcome.rows_out,
+            "columns": outcome.columns_out,
+            "metrics": outcome.metrics,
+            "notes": {**outcome.notes, "generated_kind": generated.kind, "generated_formula": generated.formula},
+            "warnings": warnings,
+            "assertions": assertions,
+            "attempts": attempts,
+            "duration_ms": int((time.perf_counter() - started) * 1000),
+            "preview": outcome.preview,
+            "sql": outcome.sql,
+            "params": step.params,
+            **extra,
+        }
 
     def _snapshot_step_tables(self, step: RecipeStep) -> list[dict[str, Any]]:
         """保留每一步当时的完整结果，后续覆盖同名表或重跑也不改变旧文件。"""
@@ -879,23 +1221,47 @@ class RecipeRunner:
 
     def _validate_outputs(self, outputs: dict[str, pd.DataFrame], history: list[dict[str, Any]] | None) -> dict[str, Any]:
         validation = validate_run(self.recipe, self.input_frames or self._input_frames(), outputs, history)
+        deliveries = self._delivery_files()
+        rule_checks = evaluate_output_file_rules(self.recipe.ordered_steps(), deliveries,
+                                                 consumed_refs=self._consumed_refs())
         if not outputs and self.recipe.metadata.get("explicit_outputs") and not self.recipe.flow()["output_files"]:
             checks = [item for item in validation["checks"] if item["rule_id"] != "auto_not_empty"]
             checks.append({"rule_id": "auto_output_contract", "rule_type": "output_contract",
                            "description": "按要求取消最终输出", "status": "pass", "severity": "error", "actual": 0,
                            "message": "完整执行流程，当前输出声明为空"})
-            return self._validation_summary(checks)
-        if outputs or not self.report["artifacts"] or self.recipe.output_spec:
+            return self._validation_summary([*checks, *rule_checks])
+        if outputs or self.recipe.output_spec:
+            return self._validation_summary([*validation["checks"], *rule_checks]) if rule_checks else validation
+        if not self.report["artifacts"] and not rule_checks and not self._allows_zero_output_files():
             return validation
-        # 文件脚本的交付物已经过沙箱文件检查；不能要求它额外伪造一张结果表。
+        # 文件脚本 / 逻辑描述的交付物按输出文件规则与沙箱检查验收；不能要求它额外伪造一张结果表。
         checks = [item for item in validation["checks"] if item["rule_id"] != "auto_not_empty"]
-        paths = [Path(item["path"]) for item in self._delivery_files()]
-        valid = bool(paths) and all(path.is_file() and path.stat().st_size > 0 for path in paths)
-        checks.append({"rule_id": "auto_files_exist", "rule_type": "files_exist", "description": "脚本交付文件完整",
-                       "status": "pass" if valid else "fail", "severity": "error", "actual": len(paths),
-                       "message": "" if valid else "部分脚本交付文件不存在或为空"})
-        if valid:  # 脚本直接生成的 Excel 文件也要能被重新打开，与其他交付路径同一标准
-            checks.extend(file_is_openable(path) for path in paths)
+        paths = [Path(item["path"]) for item in deliveries]
+        if paths:
+            valid = all(path.is_file() and path.stat().st_size > 0 for path in paths)
+            checks.append({"rule_id": "auto_files_exist", "rule_type": "files_exist", "description": "交付文件完整",
+                           "status": "pass" if valid else "fail", "severity": "error", "actual": len(paths),
+                           "message": "" if valid else "部分交付文件不存在或为空"})
+            if valid:  # 直接生成的 Excel/压缩包文件也要能被重新打开，与其他交付路径同一标准
+                if len(paths) <= 20:
+                    checks.extend(file_is_openable(path) for path in paths)
+                else:
+                    open_results = [file_is_openable(path) for path in paths]
+                    failed = [item for item in open_results if item["status"] != "pass"]
+                    if failed:
+                        checks.extend(failed[:20])
+                    else:
+                        checks.append({"rule_id": "auto_file_openable", "rule_type": "output_verify",
+                                       "description": f"全部 {len(paths)} 个交付文件均可打开",
+                                       "status": "pass", "severity": "warning", "expected": None,
+                                       "actual": len(paths), "message": ""})
+        elif self._allows_zero_output_files() and not any(c["status"] == "fail" for c in rule_checks):
+            checks.append({"rule_id": "auto_files_exist", "rule_type": "files_exist", "description": "按规则本次无需生成文件",
+                           "status": "pass", "severity": "error", "actual": 0, "message": ""})
+        elif not rule_checks:
+            checks.append({"rule_id": "auto_files_exist", "rule_type": "files_exist", "description": "交付文件完整",
+                           "status": "fail", "severity": "error", "actual": 0, "message": "未生成任何交付文件"})
+        checks.extend(rule_checks)
         for step in self.report["steps"]:
             for index, item in enumerate(step.get("checks", [])):
                 checks.append({"rule_id": f"script_{step['step_id']}_{index}", "rule_type": "script_check",
@@ -959,7 +1325,7 @@ class RecipeRunner:
 
     def _check_assertions(self, step: RecipeStep, outcome: StepOutcome) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        if step.kind == "python" and outcome.notes.get("file_only"):
+        if step.kind in {"python", "logic"} and outcome.notes.get("file_only"):
             if step.assertions:
                 # 纯文件脚本没有表格输出，行列断言无从检查。以前这里直接报错交给修复器，但修复器只会改脚本，
                 # 改不掉步骤上的断言：同一个错误重复 30 次（cv_7fdd9f0335，6 分钟）。这条断言本来就没有意义，
@@ -1185,6 +1551,8 @@ class RecipeRunner:
     def _formula_name(self, formula_id: str) -> str:
         if formula_id == "python_script":
             return "Python 脚本"
+        if formula_id == LOGIC_FORMULA_ID:
+            return "逻辑描述"
         try:
             return self.library.resolve(formula_id).spec.name
         except ValueError:
@@ -1193,7 +1561,7 @@ class RecipeRunner:
     def _recipe_brief(self) -> dict[str, Any]:
         public_fields = {"table", "lookup_table", "left", "right", "tables", "input_tables", "input_files",
                          "key", "lookup_key", "column", "columns", "target", "left_on", "right_on",
-                         "group_by", "by", "carry_columns", "mapping", "types"}
+                         "group_by", "by", "carry_columns", "mapping", "types", "instruction", "output_file_rules"}
         return {
             "id": self.recipe.id, "version": self.recipe.version, "name": self.recipe.name,
             "inputs": [{"alias": item.alias, "kind": item.kind, "source_file": item.source_file, "sheet": item.sheet}
@@ -1219,7 +1587,11 @@ class RecipeRunner:
         for out in r["outputs"]:
             cols = out.get("columns") or []
             parts.append(f"输出「{out['sheet']}」{out['rows']} 行 × {len(cols)} 列" + (f"（{'、'.join(cols)}）" if cols else ""))
-        parts.extend(f"输出文件「{item['name']}」" for item in r.get("files", []))
+        delivered_files = r.get("files", [])
+        if len(delivered_files) > 5:
+            parts.append(f"输出 {len(delivered_files)} 个文件（如「{delivered_files[0]['name']}」等）")
+        else:
+            parts.extend(f"输出文件「{item['name']}」" for item in delivered_files)
         if r["validation"]:
             parts.append(r["validation"]["summary"])
         return "，".join(parts)

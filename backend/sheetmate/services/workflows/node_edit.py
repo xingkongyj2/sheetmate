@@ -59,6 +59,10 @@ def inspect_nodes(db: Session, user: User, recipe_id: str, *, version: int | Non
                 lines = None
             item["script"] = {"script_id": step.params.get("script_id"), "script_title": step.params.get("script_title"),
                               "line_count": lines}
+        elif step.kind == "logic":
+            item["instruction"] = str(step.params.get("instruction") or step.description or "").strip()
+        if step.kind in {"python", "logic"} and step.params.get("output_file_rules"):
+            item["output_file_rules"] = step.params["output_file_rules"]
         steps.append(item)
     data: dict[str, Any] = {
         "recipe_id": recipe.id, "version": recipe.version, "name": recipe.name, "description": recipe.description,

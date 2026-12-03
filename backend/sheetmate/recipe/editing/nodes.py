@@ -23,7 +23,19 @@ from typing import Any
 
 from sheetmate.engine.formulas import FormulaLibrary
 from sheetmate.engine.scripts.store import MAX_SCRIPT_BYTES, normalize_script_title, resolve_script_code, script_params
-from sheetmate.recipe.definition.schema import MAX_RECIPE_NAME, REMOVED_OUTPUT_REFS, Recipe, RecipeStep, check_recipe
+from sheetmate.recipe.definition.output_rules import (
+    normalize_output_file_rules,
+    rule_display_name,
+    rule_summary_text,
+)
+from sheetmate.recipe.definition.schema import (
+    MAX_LOGIC_INSTRUCTION,
+    MAX_RECIPE_NAME,
+    REMOVED_OUTPUT_REFS,
+    Recipe,
+    RecipeStep,
+    check_recipe,
+)
 from sheetmate.recipe.editing.references import describe, find_filename, replace_filename
 
 MAX_EDITS = 30
@@ -217,7 +229,7 @@ def _rename_input_alias(recipe: Recipe, edit: dict[str, Any], out: _Collector) -
     references = 0
     for step in recipe.steps:
         params = step.params
-        if step.kind == "python":
+        if step.kind in {"python", "logic"}:
             if "input_tables" in params:
                 params["input_tables"], count = _replace_name(params["input_tables"], old, new)
                 references += count
@@ -231,7 +243,7 @@ def _rename_input_alias(recipe: Recipe, edit: dict[str, Any], out: _Collector) -
                 if target == old:
                     files[alias_key] = new
                     references += 1
-            if "workbook_export" not in params:
+            if step.kind == "python" and "workbook_export" not in params:
                 # 脚本若直接用别名取表（没有 table_bindings 间接引用），代码里的名字也要同步。
                 code = resolve_script_code(params)
                 replaced, count = pattern.subn(new, code)
@@ -267,13 +279,13 @@ def _input_users(recipe: Recipe, alias: str, library: FormulaLibrary) -> list[st
     users: list[str] = []
     for step in recipe.steps:
         params, used = step.params, False
-        if step.kind == "python":
+        if step.kind in {"python", "logic"}:
             tables = params.get("input_tables")
             bindings, files = params.get("table_bindings"), params.get("input_files")
             used = (isinstance(tables, list) and alias in tables
                     or isinstance(bindings, dict) and alias in bindings.values()
                     or isinstance(files, dict) and alias in files.values())
-            if not used and "workbook_export" not in params:
+            if not used and step.kind == "python" and "workbook_export" not in params:
                 try:
                     used = bool(pattern.search(resolve_script_code(params)))
                 except (OSError, ValueError):
@@ -566,6 +578,59 @@ def _edit_script(recipe: Recipe, edit: dict[str, Any], out: _Collector) -> None:
     out.needs_rerun = True
 
 
+def _update_output_rules(recipe: Recipe, edit: dict[str, Any], out: _Collector) -> None:
+    """修改 Python 或逻辑描述步骤的输出文件规则（固定文件名/个数 或 动态通配符/数量范围）。"""
+    _fields(edit, {"step_id", "rules"}, set())
+    step = _step(recipe, edit["step_id"])
+    if step.kind not in {"python", "logic"}:
+        raise NodeEditError(f"第 {step.id} 步「{step.name}」不是脚本或逻辑描述步骤，不支持配置输出文件规则。")
+    try:
+        parsed = normalize_output_file_rules(edit["rules"], step_output=step.output)
+    except ValueError as exc:
+        raise NodeEditError(f"输出文件规则无效：{exc}") from None
+    serialized = [rule.model_dump(mode="json") for rule in parsed]
+    fixed_files = [
+        {"name": rule.name, "ref": rule.ref or f"{step.output}/{rule.name}"}
+        for rule in parsed
+        if rule.mode == "fixed" and rule.name
+    ]
+    before_rules = step.params.get("output_file_rules")
+    before_files = step.params.get("output_files")
+    if before_rules == serialized and (before_files == fixed_files or (not fixed_files and not before_files)):
+        out.unchanged.append(f"第 {step.id} 步输出文件规则未变化")
+        return
+    if serialized:
+        step.params["output_file_rules"] = serialized
+        step.params["output_files"] = fixed_files
+        summary = "；".join(f"{rule_display_name(r)}（{rule_summary_text(r)}）" for r in parsed)
+        out.changes.append(f"第 {step.id} 步输出文件规则已更新：{summary}")
+    else:
+        step.params.pop("output_file_rules", None)
+        out.changes.append(f"第 {step.id} 步已清空自定义输出文件规则")
+    out.needs_rerun = False
+
+
+def _edit_logic(recipe: Recipe, edit: dict[str, Any], out: _Collector) -> None:
+    """更新逻辑描述步骤的处理描述文本。"""
+    _fields(edit, {"step_id", "instruction"}, {"description"})
+    step = _step(recipe, edit["step_id"])
+    if step.kind != "logic":
+        raise NodeEditError(f"第 {step.id} 步「{step.name}」不是逻辑描述步骤。")
+    instruction = _text(edit, "instruction", limit=MAX_LOGIC_INSTRUCTION)
+    assert instruction is not None
+    old = str(step.params.get("instruction") or step.description or "").strip()
+    if instruction == old and ("description" not in edit or _text(edit, "description", limit=1000, allow_empty=True) == step.description):
+        out.unchanged.append(f"第 {step.id} 步逻辑描述已是目标内容")
+        return
+    step.params["instruction"] = instruction
+    if "description" in edit:
+        step.description = _text(edit, "description", limit=1000, allow_empty=True) or ""
+    elif not step.description or step.description == old.splitlines()[0][:160]:
+        step.description = instruction.splitlines()[0][:160]
+    out.changes.append(f"第 {step.id} 步「{step.name}」逻辑描述已更新")
+    out.needs_rerun = True
+
+
 _OPERATIONS = {
     "update_workflow": _update_workflow,
     "rename_input_file": _rename_input_file,
@@ -577,6 +642,8 @@ _OPERATIONS = {
     "update_step": _update_step,
     "rename_script": _rename_script,
     "edit_script": _edit_script,
+    "update_output_rules": _update_output_rules,
+    "edit_logic": _edit_logic,
 }
 
 

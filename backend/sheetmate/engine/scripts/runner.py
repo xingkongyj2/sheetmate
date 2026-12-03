@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import decimal
+import io
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import numpy as np
 import openpyxl
 import pandas as pd
 
+from sheetmate.core.config import limits
 from sheetmate.core.config.settings import BACKEND_DIR
 from sheetmate.engine.workbooks.reader import ReadError
 from sheetmate.engine.workbooks.xls_convert import LIMITATIONS
@@ -36,17 +38,24 @@ from sheetmate.engine.workbooks.xls_worker import (
 
 MAX_SCRIPT_BYTES = 100_000
 MAX_FILES = 20
+MAX_DELIVER_FILES = max(20, limits.SCRIPT_MAX_DELIVER_FILES)
+MAX_TIMEOUT_SECONDS = 3600
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_TOTAL_BYTES = 100 * 1024 * 1024
+MAX_OUTPUT_TOTAL_BYTES = max(100, limits.SCRIPT_MAX_OUTPUT_MB) * 1024 * 1024
+MAX_ZIP_ENTRIES = 2000
+MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_ZIP_OPENPYXL_CHECK = 20
 MAX_LOG_BYTES = 128 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_RSS_BYTES = 1536 * 1024 * 1024
-MAX_TEMP_ENTRIES = 2000
+MAX_TEMP_ENTRIES = 10_000
 MAX_TABLES = 20
 MAX_ROWS = 100_000
 MAX_COLUMNS = 256
 MAX_CELLS = 1_000_000
 _SUFFIXES = {".xlsx", ".xlsm", ".csv"}
+_OUTPUT_SUFFIXES = _SUFFIXES | {".zip"}
 
 
 @dataclass
@@ -303,25 +312,15 @@ def _temporary_usage(root: Path) -> int:
     return total
 
 
-def _validate_output(path: Path) -> None:
-    if path.is_symlink() or not path.is_file() or path.suffix.lower() not in _SUFFIXES:
-        raise ValueError("脚本输出只能是普通的 xlsx、xlsm 或 csv 文件，不能是目录或符号链接")
-    if path.stat().st_size > MAX_FILE_BYTES:
-        raise ValueError("单个脚本输出文件不能超过 50 MB")
-    if path.suffix.lower() == ".csv":
-        cells = 0
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            for index, row in enumerate(csv.reader(handle), start=1):
-                cells += len(row)
-                if index > MAX_ROWS + 1 or len(row) > MAX_COLUMNS or cells > MAX_CELLS:
-                    raise ValueError("输出 CSV 超过行数、列数或单元格上限")
-        return
+def _validate_excel_source(source: Path | io.BytesIO) -> None:
     try:
-        with zipfile.ZipFile(path) as archive:
+        with zipfile.ZipFile(source) as archive:
             entries = archive.infolist()
             if len(entries) > 10_000 or sum(entry.file_size for entry in entries) > 256 * 1024 * 1024:
                 raise ValueError("Excel 解压后的内容超过校验上限")
-        workbook = openpyxl.load_workbook(path, read_only=True, data_only=False)
+        if isinstance(source, io.BytesIO):
+            source.seek(0)
+        workbook = openpyxl.load_workbook(source, read_only=True, data_only=False)
         try:
             if len(workbook.worksheets) > MAX_TABLES:
                 raise ValueError("Excel 输出工作表不能超过 20 张")
@@ -329,7 +328,7 @@ def _validate_output(path: Path) -> None:
             for sheet in workbook:
                 if (sheet.max_row or 0) > MAX_ROWS or (sheet.max_column or 0) > MAX_COLUMNS:
                     raise ValueError("Excel 输出超过行数或列数上限")
-                for row in sheet.iter_rows():
+                for row in sheet.iter_rows(values_only=True):
                     cells += len(row)
                     if cells > MAX_CELLS:
                         raise ValueError("Excel 输出累计单元格超过上限")
@@ -339,24 +338,126 @@ def _validate_output(path: Path) -> None:
         raise ValueError("脚本生成的 Excel 文件无法读取，请修复后重新生成") from exc
 
 
+def _validate_csv_text(text: str) -> None:
+    cells = 0
+    for index, row in enumerate(csv.reader(io.StringIO(text)), start=1):
+        cells += len(row)
+        if index > MAX_ROWS + 1 or len(row) > MAX_COLUMNS or cells > MAX_CELLS:
+            raise ValueError("输出 CSV 超过行数、列数或单元格上限")
+
+
+def _validate_zip_output(path: Path) -> None:
+    if path.stat().st_size > MAX_OUTPUT_TOTAL_BYTES:
+        raise ValueError(f"单个脚本输出压缩包不能超过 {MAX_OUTPUT_TOTAL_BYTES // (1024 * 1024)} MB")
+    try:
+        with zipfile.ZipFile(path) as archive:
+            entries = archive.infolist()
+            if len(entries) > MAX_ZIP_ENTRIES:
+                raise ValueError(f"输出 zip 压缩包内条目不能超过 {MAX_ZIP_ENTRIES} 个")
+            if sum(entry.file_size for entry in entries) > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise ValueError("输出 zip 压缩包解压后的内容超过校验上限")
+            file_entries: list[zipfile.ZipInfo] = []
+            for entry in entries:
+                if stat.S_ISLNK(entry.external_attr >> 16):
+                    raise ValueError("输出 zip 压缩包不能包含符号链接")
+                name = entry.filename
+                if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+                    raise ValueError("输出 zip 压缩包包含无效路径")
+                parts = [part for part in name.split("/") if part]
+                if any(part in {".", ".."} for part in parts):
+                    raise ValueError("输出 zip 压缩包不能包含越界路径")
+                if entry.is_dir():
+                    continue
+                if Path(name).suffix.lower() not in _SUFFIXES:
+                    raise ValueError("输出 zip 压缩包内只能包含 xlsx、xlsm 或 csv 文件")
+                if entry.file_size > MAX_FILE_BYTES:
+                    raise ValueError("输出 zip 压缩包内单个文件不能超过 50 MB")
+                file_entries.append(entry)
+            if not file_entries:
+                raise ValueError("输出 zip 压缩包不能为空")
+            if len(file_entries) <= MAX_ZIP_OPENPYXL_CHECK:
+                deep_indices = set(range(len(file_entries)))
+            else:
+                head = min(15, MAX_ZIP_OPENPYXL_CHECK)
+                tail = max(0, MAX_ZIP_OPENPYXL_CHECK - head)
+                deep_indices = set(range(head)) | set(range(len(file_entries) - tail, len(file_entries)))
+            total_actual = 0
+            for index, entry in enumerate(file_entries):
+                with archive.open(entry, "r") as handle:
+                    raw = handle.read(MAX_FILE_BYTES + 1)
+                if len(raw) > MAX_FILE_BYTES:
+                    raise ValueError("输出 zip 压缩包内单个文件不能超过 50 MB")
+                total_actual += len(raw)
+                if total_actual > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError("输出 zip 压缩包解压后的内容超过校验上限")
+                suffix = Path(entry.filename).suffix.lower()
+                if suffix == ".csv":
+                    try:
+                        text = raw.decode("utf-8-sig")
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(f"压缩包内 CSV「{entry.filename}」不是有效的 UTF-8 编码") from exc
+                    if index in deep_indices:
+                        _validate_csv_text(text)
+                else:
+                    buf = io.BytesIO(raw)
+                    if index in deep_indices:
+                        _validate_excel_source(buf)
+                    else:
+                        with zipfile.ZipFile(buf) as inner:
+                            inner_entries = inner.infolist()
+                            if len(inner_entries) > 10_000 or sum(e.file_size for e in inner_entries) > 256 * 1024 * 1024:
+                                raise ValueError("压缩包内 Excel 解压后的内容超过校验上限")
+                            names = {e.filename for e in inner_entries}
+                            if "[Content_Types].xml" not in names or "xl/workbook.xml" not in names:
+                                raise ValueError(f"压缩包内 Excel「{entry.filename}」结构不完整")
+    except (zipfile.BadZipFile, KeyError, OSError) as exc:
+        raise ValueError("脚本生成的 zip 压缩包无法读取，请修复后重新生成") from exc
+
+
+def _validate_output(path: Path) -> None:
+    suffix = path.suffix.lower()
+    if path.is_symlink() or not path.is_file() or suffix not in _OUTPUT_SUFFIXES:
+        raise ValueError("脚本输出只能是普通的 xlsx、xlsm、csv 或 zip 文件，不能是目录或符号链接")
+    if suffix == ".zip":
+        _validate_zip_output(path)
+        return
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError("单个脚本输出文件不能超过 50 MB")
+    if suffix == ".csv":
+        cells = 0
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            for index, row in enumerate(csv.reader(handle), start=1):
+                cells += len(row)
+                if index > MAX_ROWS + 1 or len(row) > MAX_COLUMNS or cells > MAX_CELLS:
+                    raise ValueError("输出 CSV 超过行数、列数或单元格上限")
+        return
+    _validate_excel_source(path)
+
+
 def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, Path], output_dir: Path, *,
-                   timeout_seconds: float = 30, cancel_event: threading.Event | None = None) -> ScriptResult:
+                   timeout_seconds: float | None = None, max_deliver_files: int | None = None,
+                   cancel_event: threading.Event | None = None) -> ScriptResult:
     """脚本在临时目录中执行；只有全程成功且结构合法的输出才复制到 output_dir。"""
     started = time.monotonic()
     outcome = ScriptResult()
     copied: list[Path] = []
+    effective_timeout = float(limits.SCRIPT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds)
+    effective_max_deliver = MAX_DELIVER_FILES if max_deliver_files is None else int(max_deliver_files)
     try:
         if not isinstance(code, str) or not code.strip() or len(code.encode("utf-8")) > MAX_SCRIPT_BYTES:
             raise ValueError("Python 脚本不能为空，且不能超过 100 KB")
-        if not 0 < timeout_seconds <= 120:
-            raise ValueError("脚本运行时限必须大于 0 且不超过 120 秒")
-        deadline = started + timeout_seconds
+        if not 0 < effective_timeout <= MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"脚本运行时限必须大于 0 且不超过 {MAX_TIMEOUT_SECONDS} 秒")
+        if not 1 <= effective_max_deliver <= 2000:
+            raise ValueError("脚本最大交付文件数必须在 1~2000 之间")
+        deadline = started + effective_timeout
 
-        def interrupted() -> bool:
+        def interrupted(check_deadline: float | None = None) -> bool:
+            limit_at = deadline if check_deadline is None else check_deadline
             if cancel_event is not None and cancel_event.is_set():
                 outcome.status, outcome.error = "cancelled", "脚本执行已停止"
-            elif time.monotonic() >= deadline:
-                outcome.status, outcome.error = "timeout", f"脚本超过 {timeout_seconds:g} 秒运行时限，请缩小数据范围或优化脚本"
+            elif not outcome.error and time.monotonic() >= limit_at:
+                outcome.status, outcome.error = "timeout", f"脚本超过 {effective_timeout:g} 秒运行时限，请缩小数据范围或优化脚本"
             return bool(outcome.error)
 
         if len(tables) > MAX_TABLES or len(files) > MAX_FILES:
@@ -409,7 +510,13 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
                 aliases[alias] = filename
             if interrupted():
                 return outcome
-            manifest = {"tables": prepared, "files": aliases, "timeout_seconds": deadline - time.monotonic()}
+            manifest = {
+                "tables": prepared,
+                "files": aliases,
+                "timeout_seconds": deadline - time.monotonic(),
+                "max_deliver_files": effective_max_deliver,
+                "max_output_file_bytes": MAX_OUTPUT_TOTAL_BYTES,
+            }
             (root / "manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
                 encoding="utf-8",
@@ -427,6 +534,7 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
             stdout_path, stderr_path = root / "stdout.log", root / "stderr.log"
             if interrupted():
                 return outcome
+            temp_limit = MAX_OUTPUT_TOTAL_BYTES * 2 + input_bytes + MAX_RESPONSE_BYTES
             with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
                 process = subprocess.Popen(command, cwd=root, env=environment, stdin=subprocess.DEVNULL,
                                            stdout=stdout, stderr=stderr, **options)
@@ -442,7 +550,7 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
                         if now_tick - last_resource_check >= 0.25:
                             last_resource_check = now_tick
                             total_bytes = _temporary_usage(root)
-                            if total_bytes > MAX_TOTAL_BYTES + input_bytes + MAX_RESPONSE_BYTES:
+                            if total_bytes > temp_limit:
                                 outcome.status, outcome.error = "output_limit", "脚本临时输出超过大小上限"
                                 break
                             if sys.platform == "darwin":
@@ -462,7 +570,7 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
                 setattr(outcome, attribute, getattr(outcome, attribute).replace(str(root), "<脚本临时目录>"))
             if interrupted():
                 return outcome
-            if _temporary_usage(root) > MAX_TOTAL_BYTES + input_bytes + MAX_RESPONSE_BYTES:
+            if _temporary_usage(root) > temp_limit:
                 outcome.status, outcome.error = "output_limit", "脚本临时输出超过大小上限"
                 return outcome
             if process.returncode != 0:
@@ -492,30 +600,32 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
             output_root = root / "outputs"
             if output_root.is_symlink() or not output_root.is_dir():
                 raise ValueError("脚本输出目录不能替换为符号链接或其他文件")
-            selected = _selected_names(response.get("deliver_files", []), field_name="deliver_files", maximum=MAX_FILES)
+            selected = _selected_names(response.get("deliver_files", []), field_name="deliver_files", maximum=effective_max_deliver)
             if any(name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name for name in selected):
                 raise ValueError("deliver_files 只能选择 OUTPUT_DIR 顶层文件，不能越界或引用子目录")
             outputs = [output_root / name for name in selected]
+            # 脚本本体已经跑完；后续输出校验与复制使用独立宽裕时限，避免批量生成 100+ 文件在校验阶段被误判超时。
+            post_deadline = time.monotonic() + max(120.0, effective_timeout)
             for path in outputs:
-                if interrupted():
+                if interrupted(post_deadline):
                     return outcome
                 _validate_output(path)
-            if interrupted():
+            if interrupted(post_deadline):
                 return outcome
-            if sum(path.lstat().st_size for path in outputs) > MAX_TOTAL_BYTES:
-                raise ValueError("脚本输出文件数量或大小超过上限")
+            if sum(path.lstat().st_size for path in outputs) > MAX_OUTPUT_TOTAL_BYTES:
+                raise ValueError(f"脚本输出文件累计大小不能超过 {MAX_OUTPUT_TOTAL_BYTES // (1024 * 1024)} MB")
             output_dir = Path(output_dir)
             if outputs:
                 output_dir.mkdir(parents=True, exist_ok=True)
             for path in outputs:
-                if interrupted():
+                if interrupted(post_deadline):
                     return outcome
                 destination = output_dir / path.name
                 # xb 保证只新建，不覆盖同目录已有结果或原件。
                 with destination.open("xb") as target, path.open("rb") as source:
                     copied.append(destination)
                     shutil.copyfileobj(source, target)
-                if interrupted():
+                if interrupted(post_deadline):
                     return outcome
             outcome.ok, outcome.status = True, "success"
             outcome.result_tables, outcome.output_files, outcome.result = frames, copied, result
@@ -523,7 +633,7 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
     except XlsConversionCancelled:
         outcome.status, outcome.error = "cancelled", "脚本执行已停止"
     except XlsConversionTimeout:
-        outcome.status, outcome.error = "timeout", f"脚本超过 {timeout_seconds:g} 秒运行时限，请缩小数据范围或优化脚本"
+        outcome.status, outcome.error = "timeout", f"脚本超过 {effective_timeout:g} 秒运行时限，请缩小数据范围或优化脚本"
     except Exception as exc:
         outcome.error = str(exc) or type(exc).__name__
     finally:

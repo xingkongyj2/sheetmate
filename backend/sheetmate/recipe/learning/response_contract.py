@@ -42,12 +42,28 @@ _RULE = {
     "required": ["type"],
 }
 
+_OUTPUT_FILE_RULE = {
+    "type": "object",
+    "properties": {
+        "mode": {"type": "string", "enum": ["fixed", "dynamic"]},
+        "name": _TEXT,
+        "ref": _TEXT,
+        "pattern": _TEXT,
+        "extensions": {"type": "array", "items": _NONEMPTY_TEXT},
+        "min_count": {"type": "integer", "minimum": 0},
+        "max_count": {"type": ["integer", "null"], "minimum": 0},
+        "description": _TEXT,
+        "sample_names": {"type": "array", "items": _NONEMPTY_TEXT},
+        "sample_count": {"type": ["integer", "null"], "minimum": 0},
+    },
+}
+
 _STEP = {
     "type": "object",
     "properties": {
         "id": {"type": "integer"},
         "name": _TEXT,
-        "kind": {"type": "string", "enum": ["formula", "sql", "python"]},
+        "kind": {"type": "string", "enum": ["formula", "sql", "python", "logic"]},
         "action": _TEXT,
         "formula": _TEXT,
         "params": {
@@ -55,6 +71,8 @@ _STEP = {
             "properties": {
                 "output_tables": {"type": ["object", "null"], "additionalProperties": _NONEMPTY_TEXT},
                 "file_tables": {"type": "object", "additionalProperties": {"type": "object"}},
+                "output_file_rules": {"type": "array", "items": _OUTPUT_FILE_RULE},
+                "instruction": _TEXT,
             },
         },
         "output": _NONEMPTY_TEXT,
@@ -66,7 +84,7 @@ _STEP = {
     "anyOf": [
         {"properties": {"formula": _NONEMPTY_TEXT}, "required": ["formula"]},
         {"properties": {"action": _NONEMPTY_TEXT}, "required": ["action"]},
-        {"properties": {"kind": {"enum": ["sql", "python"]}}, "required": ["kind"]},
+        {"properties": {"kind": {"enum": ["sql", "python", "logic"]}}, "required": ["kind"]},
     ],
 }
 
@@ -127,10 +145,15 @@ def validate_recipe_response(value: Any) -> None:
         output = output[:60]
         step_outputs[index] = output
         formula = str(raw.get("formula") or raw.get("action") or "").strip()
-        if raw.get("kind") == "python" or (raw.get("kind") != "sql" and formula == "python_script"):
+        if raw.get("kind") in {"python", "logic"} or (raw.get("kind") != "sql" and formula in {"python_script", "logic_description"}):
             params = raw.get("params", {})
             mapping = params.get("output_tables")
-            known_tables.update([output] if mapping is None else mapping.values())
+            is_logic = raw.get("kind") == "logic" or formula == "logic_description"
+            if is_logic and mapping is None:
+                if params.get("output_mode") == "table":
+                    known_tables.add(output)
+            else:
+                known_tables.update([output] if mapping is None else mapping.values())
             known_tables.update(params.get("file_tables", {}))
         else:
             known_tables.add(output)

@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import threading
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from sheetmate.core.config.settings import settings
 
@@ -19,19 +21,30 @@ class Base(DeclarativeBase):
 
 
 settings.ensure_dirs()
+# 本地单文件 SQLite 不应受 SQLAlchemy 2.0 默认 QueuePool(5+10) 连接数上限约束：
+# 多文件批量交付、SSE 长连接、后台脱敏与前端轮询并发时，QueuePool 容易触发 15 连接耗尽报错；
+# 使用 NullPool 每次会话结束即释放本地文件句柄，配合 WAL + busy_timeout 支持高并发读写。
 engine = create_engine(
     f"sqlite:///{settings.db_path}",
-    connect_args={"check_same_thread": False, "timeout": 30},
+    connect_args={"check_same_thread": False, "timeout": 60},
+    poolclass=NullPool,
 )
+_wal_lock = threading.Lock()
+_wal_initialized = False
 
 
 @event.listens_for(engine, "connect")
 def _sqlite_pragmas(dbapi_connection, _record) -> None:
     """启用外键约束、WAL 并发读写、锁等待超时与合理刷盘策略。"""
+    global _wal_initialized
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA busy_timeout=30000")
+    cursor.execute("PRAGMA busy_timeout=60000")
+    if not _wal_initialized:
+        with _wal_lock:
+            if not _wal_initialized:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                _wal_initialized = True
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.execute("PRAGMA cache_size=-16000")

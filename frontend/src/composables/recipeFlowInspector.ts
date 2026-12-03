@@ -48,6 +48,7 @@ function outputArtifacts(node: FlowFileNode, states: StepState[]) {
 }
 
 export function inspectorFileIds(node: FlowFileNode, states: StepState[] = []): string[] {
+  if (node.batchFileIds?.length) return [...node.batchFileIds]
   if (node.fileId) return [node.fileId]
   if (node.direction !== 'output') return []
   return [...new Set(outputArtifacts(node, states).flatMap(({ artifact }) => artifact.file_id ? [artifact.file_id] : []))]
@@ -66,6 +67,7 @@ export function inspectorStep(flow: RecipeFlowData, states: StepState[], recipe:
     name: state?.name || flowStep?.name || planned?.name || `步骤 ${id}`,
     description: report?.description || state?.description || flowStep?.description || planned?.description || '',
     explanation: planned?.explanation || '',
+    instruction: text(report?.instruction) || text(params.instruction) || text(flowStep?.instruction),
     tool: { kind, formula, formula_kind: report?.formula_kind || state?.formula_kind || flowStep?.formula_kind || planned?.formula_kind },
     formulaName: report?.formula_name || state?.formula_name || formula,
     inputNames: Object.keys(report?.rows_in ?? {}).length ? Object.keys(report!.rows_in!) : flowStep?.inputs ?? [],
@@ -77,6 +79,10 @@ export function inspectorStep(flow: RecipeFlowData, states: StepState[], recipe:
 
 /** Only recorded bindings identify a file; wildcard patterns are requirements, not file IDs. */
 export function inspectorFileMatches(node: FlowFileNode, flow: RecipeFlowData, files: FileInfo[], states: StepState[] = []): FileInfo[] {
+  if (node.batchFileIds?.length) {
+    const wanted = new Set(node.batchFileIds)
+    return files.filter((file) => wanted.has(file.file_id))
+  }
   if (node.fileId) return files.filter((file) => file.file_id === node.fileId)
 
   const names = new Set<string>()
@@ -110,5 +116,11 @@ export function inspectorFileMatches(node: FlowFileNode, flow: RecipeFlowData, f
   const candidates = files.filter((file) => node.direction === 'output' ? file.kind === 'output' : file.kind !== 'output' || inputSources.has(file.filename))
   const directIds = candidates.filter((file) => ids.has(file.file_id))
   if (directIds.length) return directIds
+  if (node.direction === 'output' && node.mode === 'dynamic') {
+    // 动态规则输出：若按文件名精确匹配为空，返回该流程实际产出的非中间输出文件供查看。
+    const exact = candidates.filter((file) => names.has(file.filename))
+    if (exact.length) return exact
+    return candidates.filter((file) => !file.intermediate && file.delivery_status !== 'intermediate' && file.delivery_status !== 'superseded')
+  }
   return candidates.filter((file) => names.has(file.filename))
 }

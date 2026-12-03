@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ArrowDownToLine, ChevronRight, Eye, Sheet, LoaderCircle, Pencil, Trash2, TriangleAlert, X } from '@lucide/vue'
+import { ArrowDownToLine, Check, ChevronRight, Download, Eye, Sheet, LoaderCircle, Pencil, Trash2, TriangleAlert, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import { conversationApi, customerApi, fileApi, recipeApi, runApi, scriptApi } from '@/api'
 import { errorText } from '@/api/http'
-import type { FileInfo, FormulaInfo, PrivacyColumns, RecipeEditRequest, RecipeFlowData, RecipeJSON, ScriptFile, StepReport } from '@/api/types'
+import type { FileInfo, FormulaInfo, OutputFileRule, PrivacyColumns, RecipeEditRequest, RecipeFlowData, RecipeJSON, ScriptFile, StepReport } from '@/api/types'
 import DataTable from '@/components/common/DataTable.vue'
 import PrivacyStatusIcon from '@/components/chat/PrivacyStatusIcon.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
@@ -14,9 +14,10 @@ import { formatCount, privacyStatusShort, privacyStatusText } from '@/composable
 import { usePrivacyStatus } from '@/composables/usePrivacyStatus'
 import { completeInspectorRecipe, inspectorCustomerFiles, inspectorFileIds, inspectorFileMatches, inspectorStates, inspectorStep } from '@/composables/recipeFlowInspector'
 import type { FlowSelection, RecipeFlowContext } from '@/composables/recipeFlowInteraction'
-import { recipeStepTitle, recipeToolKind, recipeToolLabel } from '@/composables/recipeTools'
+import { outputRuleSummary, recipeStepTitle, recipeToolKind, recipeToolLabel } from '@/composables/recipeTools'
 import { formatSql } from '@/composables/sqlFormat'
 import { scriptReferences, scriptTitle } from '@/composables/scriptPresentation'
+import { useToast } from '@/composables/useToast'
 
 import FlowCodeBlock from './FlowCodeBlock.vue'
 
@@ -29,7 +30,8 @@ const props = withDefaults(defineProps<{
   recipe?: RecipeJSON
   editable?: boolean
 }>(), { states: () => [], files: () => [] })
-const emit = defineEmits<{ close: []; preview: [file: FileInfo]; edit: [operation: RecipeEditRequest['operation'], options?: { focus?: 'sql' | 'python' | 'formula' | 'name' }] }>()
+const emit = defineEmits<{ close: []; changed: []; preview: [file: FileInfo]; edit: [operation: RecipeEditRequest['operation'], options?: { focus?: 'sql' | 'python' | 'formula' | 'logic' | 'name' }] }>()
+const toast = useToast()
 
 const fetchedRecipe = ref<RecipeJSON>()
 const runRecipe = ref<RecipeJSON>()
@@ -62,19 +64,142 @@ const selectionKey = computed(() => props.selection.kind === 'step' ? `step:${pr
 const referencedFileIds = computed(() => fileNode.value ? inspectorFileIds(fileNode.value, effectiveStates.value) : [])
 const title = computed(() => step.value?.name || fileNode.value?.name || '节点详情')
 const headerTitle = computed(() => step.value ? `步骤 ${step.value.id} · ${recipeStepTitle({ ...step.value.tool, name: title.value })}` : title.value)
-const scripts = computed(() => step.value ? scriptReferences([step.value.flowStep, step.value.planned, step.value.params, step.value.report?.result]) : [])
+const scripts = computed(() => step.value ? scriptReferences([step.value.flowStep, step.value.planned, step.value.params, step.value.report, step.value.report?.result]) : [])
+const isLogic = computed(() => !!step.value && recipeToolKind(step.value.tool) === 'logic')
 const isFormula = computed(() => !!step.value?.formulaName && !!step.value && recipeToolKind(step.value.tool) === 'formula')
 const hasInlineCode = computed(() => !!code.value && !loadedScripts.value.some((script) => script.code.trim() === code.value.trim()))
-/** 「AI 修改」只放在这一步主要的代码区上：公式步骤放公式，SQL 步骤放 SQL，脚本步骤放脚本 */
-const aiSection = computed<'formula' | 'sql' | 'script' | null>(() => {
+/** 「AI 修改」只放在这一步主要的代码区上：公式步骤放公式，SQL 步骤放 SQL，脚本步骤放脚本，逻辑描述放逻辑描述 */
+const aiSection = computed<'formula' | 'sql' | 'script' | 'logic' | null>(() => {
   if (!props.editable || !step.value) return null
+  if (isLogic.value) return 'logic'
   if (isFormula.value) return 'formula'
   if (sql.value) return 'sql'
   if (hasInlineCode.value || scripts.value.length) return 'script'
   return null
 })
-const aiFocus = computed<'sql' | 'python' | 'formula' | undefined>(() => (aiSection.value === 'formula' ? 'formula' : aiSection.value === 'sql' ? 'sql' : aiSection.value === 'script' ? 'python' : undefined))
+const aiFocus = computed<'sql' | 'python' | 'formula' | 'logic' | undefined>(() => (
+  aiSection.value === 'logic' ? 'logic' : aiSection.value === 'formula' ? 'formula' : aiSection.value === 'sql' ? 'sql' : aiSection.value === 'script' ? 'python' : undefined
+))
 const isPython = computed(() => !!step.value && recipeToolKind(step.value.tool) === 'python')
+const recipeIdForEdit = computed(() => props.context?.recipeId || fullRecipe.value?.id || '')
+
+// ---- 逻辑描述就地编辑 ----
+const editingLogic = ref(false)
+const logicDraft = ref('')
+const savingLogic = ref(false)
+watch(() => selectionKey.value, () => { editingLogic.value = false; editingRule.value = false })
+function startEditLogic() {
+  logicDraft.value = step.value?.instruction || step.value?.description || ''
+  editingLogic.value = true
+}
+async function saveLogicEdit() {
+  if (!step.value || !recipeIdForEdit.value || savingLogic.value) return
+  const text = logicDraft.value.trim()
+  if (!text) { toast.error('处理逻辑描述不能为空'); return }
+  savingLogic.value = true
+  try {
+    await recipeApi.editNodes(recipeIdForEdit.value, {
+      edits: [{ op: 'edit_logic', step_id: step.value.id, instruction: text }],
+      note: '编辑逻辑描述',
+    })
+    editingLogic.value = false
+    toast.success('已保存逻辑描述')
+    emit('changed')
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    savingLogic.value = false
+  }
+}
+
+// ---- 输出文件规则就地编辑（支持固定 / 动态规则切换） ----
+const outputRuleStepId = computed<number | null>(() => {
+  const node = fileNode.value
+  if (!node || node.direction !== 'output') return null
+  if (node.stepId) return node.stepId
+  const found = fullRecipe.value?.steps.find((s) => s.output === node.source && (s.kind === 'python' || s.kind === 'logic'))
+  return found?.id ?? null
+})
+const canEditOutputRule = computed(() => !!props.editable && !!recipeIdForEdit.value && outputRuleStepId.value !== null)
+const editingRule = ref(false)
+const savingRule = ref(false)
+const ruleMode = ref<'dynamic' | 'fixed'>('dynamic')
+const ruleName = ref('')
+const rulePattern = ref('*.xlsx')
+const ruleExtensions = ref('.xlsx')
+const ruleMinCount = ref<number>(1)
+const ruleMaxCount = ref<string>('')
+const ruleDescription = ref('')
+function startEditRule() {
+  const node = fileNode.value
+  if (!node) return
+  ruleMode.value = node.mode === 'dynamic' ? 'dynamic' : 'fixed'
+  ruleName.value = node.mode === 'dynamic' ? (node.name || '动态输出文件') : (node.name || '')
+  rulePattern.value = node.pattern || (node.extensions?.length === 1 ? `*${node.extensions[0]}` : '*')
+  ruleExtensions.value = (node.extensions ?? []).join(', ')
+  ruleMinCount.value = node.minCount ?? 1
+  ruleMaxCount.value = node.maxCount !== null && node.maxCount !== undefined ? String(node.maxCount) : ''
+  ruleDescription.value = node.description || ''
+  editingRule.value = true
+}
+async function saveRuleEdit() {
+  if (!recipeIdForEdit.value || outputRuleStepId.value === null || savingRule.value) return
+  const rules: OutputFileRule[] = []
+  if (ruleMode.value === 'fixed') {
+    const names = ruleName.value.split(/[\n,，]+/).map((s) => s.trim()).filter(Boolean)
+    if (!names.length) { toast.error('固定模式请填写至少一个文件名'); return }
+    for (const name of names) {
+      rules.push({ mode: 'fixed', name, min_count: 1, max_count: 1, description: ruleDescription.value.trim() || undefined })
+    }
+  } else {
+    const minCount = Math.max(0, Number(ruleMinCount.value) || 0)
+    const maxRaw = ruleMaxCount.value.trim()
+    const maxCount = maxRaw === '' ? null : Math.max(0, Number(maxRaw))
+    if (maxCount !== null && (Number.isNaN(maxCount) || maxCount < minCount)) {
+      toast.error('最多文件数必须大于等于最少文件数（留空表示不限）')
+      return
+    }
+    const extensions = ruleExtensions.value.split(/[\s,，;；/]+/).map((s) => s.trim()).filter(Boolean)
+    rules.push({
+      mode: 'dynamic',
+      name: ruleName.value.trim() || undefined,
+      pattern: rulePattern.value.trim() || '*',
+      extensions,
+      min_count: minCount,
+      max_count: maxCount,
+      description: ruleDescription.value.trim() || undefined,
+    })
+  }
+  savingRule.value = true
+  try {
+    await recipeApi.editNodes(recipeIdForEdit.value, {
+      edits: [{ op: 'update_output_rules', step_id: outputRuleStepId.value, rules }],
+      note: '更新输出文件规则',
+    })
+    editingRule.value = false
+    toast.success('已保存输出文件规则')
+    emit('changed')
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    savingRule.value = false
+  }
+}
+
+// ---- 批量打包下载 ----
+const zipping = ref(false)
+async function downloadAllMatchedZip() {
+  if (zipping.value || matchedFiles.value.length <= 1) return
+  zipping.value = true
+  try {
+    const baseName = (props.context?.title || fileNode.value?.name || '输出结果').replace(/[\\/:*?"<>|]+/g, '_')
+    await fileApi.downloadZip(matchedFiles.value.map((f) => f.file_id), `${baseName}_全部${matchedFiles.value.length}个文件.zip`)
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    zipping.value = false
+  }
+}
 const formulaDefinition = computed(() => {
   if (!step.value || recipeToolKind(step.value.tool) !== 'formula') return undefined
   const catalog = formulaCatalog.value
@@ -89,7 +214,7 @@ const formulaTitle = computed(() => {
 const statusLabel = computed(() => step.value?.state?.status === 'repairing' ? '修复中' : step.value?.state?.status === 'pending' ? '等待执行' : undefined)
 const params = computed(() => {
   const values = { ...(step.value?.params ?? {}) }
-  for (const key of ['code', 'sql', 'script_id', 'script_title', 'script_filename']) delete values[key]
+  for (const key of ['code', 'sql', 'script_id', 'script_title', 'script_filename', 'instruction']) delete values[key]
   return values
 })
 const paramsText = computed(() => JSON.stringify(params.value, null, 2))
@@ -406,7 +531,32 @@ function paramValue(value: unknown): string {
           </div>
         </section>
 
-        <section v-if="showDescription" class="fi-module" data-testid="step-description">
+        <section v-if="isLogic" class="fi-module" data-testid="step-logic">
+          <div class="fi-module-head">
+            <h4>逻辑描述</h4>
+            <button v-if="editable && recipeIdForEdit && !editingLogic" type="button" class="btn-text h-7 px-2 py-0 text-xs" @click="startEditLogic"><Pencil class="size-3.5" />编辑描述</button>
+          </div>
+          <div class="fi-card">
+            <div v-if="editingLogic" class="space-y-3">
+              <textarea v-model="logicDraft" rows="6" class="input w-full resize-y rounded-xl text-[13px] leading-6" placeholder="描述这一步每次运行应如何根据新文件动态处理和核对…" />
+              <div class="flex justify-end gap-2">
+                <button type="button" class="btn-line h-8 px-3 py-0 text-xs" :disabled="savingLogic" @click="editingLogic = false">取消</button>
+                <button type="button" class="btn-ink h-8 gap-1 px-3.5 py-0 text-xs" :disabled="savingLogic" @click="saveLogicEdit">
+                  <LoaderCircle v-if="savingLogic" class="size-3.5 animate-spin" /><Check v-else class="size-3.5" />保存为新版本
+                </button>
+              </div>
+            </div>
+            <template v-else>
+              <p class="fi-text">{{ step.instruction || step.description }}</p>
+              <p class="mt-2.5 text-xs leading-5 text-faint">每次运行时会结合当次上传文件的真实结构与这段描述，由 AI 现场生成并执行处理逻辑，不会写死公式或脚本。</p>
+              <p v-if="step.report?.generated_explanation" class="mt-2 rounded-xl bg-paper/75 px-3 py-2 text-xs leading-5 text-mute">
+                本次动态生成方案：{{ step.report.generated_explanation }}
+              </p>
+            </template>
+          </div>
+        </section>
+
+        <section v-if="showDescription && !isLogic" class="fi-module" data-testid="step-description">
           <div class="fi-module-head"><h4>说明</h4></div>
           <div class="fi-card"><p class="fi-text">{{ step.description }}</p></div>
         </section>
@@ -498,11 +648,95 @@ function paramValue(value: unknown): string {
 
       <!-- 输入 / 输出文件：每个模块 = 大标题（在卡片外面）+ 一张包着内容的卡片，模块之间留出间距 -->
       <template v-else-if="fileNode">
+        <!-- 输出文件规则（固定文件名/个数 或 动态规则） -->
+        <section v-if="fileNode.direction === 'output' && (fileNode.mode === 'dynamic' || canEditOutputRule)" class="fi-module" data-testid="output-rule">
+          <div class="fi-module-head">
+            <h4>输出规则</h4>
+            <button v-if="canEditOutputRule && !editingRule" type="button" class="btn-text h-7 px-2 py-0 text-xs" @click="startEditRule"><Pencil class="size-3.5" />编辑规则</button>
+          </div>
+          <div class="fi-card">
+            <div v-if="editingRule" class="space-y-3 text-xs">
+              <div class="flex gap-2">
+                <button type="button" class="flex-1 rounded-xl border px-3 py-2 text-center font-medium transition" :class="ruleMode === 'dynamic' ? 'border-ink bg-ink text-white' : 'border-line bg-white text-mute'" @click="ruleMode = 'dynamic'">动态规则（个数/文件名不固定）</button>
+                <button type="button" class="flex-1 rounded-xl border px-3 py-2 text-center font-medium transition" :class="ruleMode === 'fixed' ? 'border-ink bg-ink text-white' : 'border-line bg-white text-mute'" @click="ruleMode = 'fixed'">固定文件（精确文件名）</button>
+              </div>
+              <label class="block space-y-1">
+                <span class="text-mute">{{ ruleMode === 'fixed' ? '固定文件名（多个用逗号或换行分隔）' : '规则名称（展示用）' }}</span>
+                <input v-model="ruleName" class="input w-full rounded-xl text-xs" :placeholder="ruleMode === 'fixed' ? '如：月度汇总.xlsx' : '如：各子卡明细（*.xlsx）'" />
+              </label>
+              <template v-if="ruleMode === 'dynamic'">
+                <div class="grid grid-cols-2 gap-2.5">
+                  <label class="block space-y-1">
+                    <span class="text-mute">文件名规则（通配符）</span>
+                    <input v-model="rulePattern" class="input w-full rounded-xl text-xs" placeholder="* 或 *.xlsx 或 子卡_*.xlsx" />
+                  </label>
+                  <label class="block space-y-1">
+                    <span class="text-mute">允许格式（留空不限）</span>
+                    <input v-model="ruleExtensions" class="input w-full rounded-xl text-xs" placeholder=".xlsx, .csv, .zip" />
+                  </label>
+                </div>
+                <div class="grid grid-cols-2 gap-2.5">
+                  <label class="block space-y-1">
+                    <span class="text-mute">最少文件数</span>
+                    <input v-model.number="ruleMinCount" type="number" min="0" class="input w-full rounded-xl text-xs" />
+                  </label>
+                  <label class="block space-y-1">
+                    <span class="text-mute">最多文件数（留空不限）</span>
+                    <input v-model="ruleMaxCount" type="number" min="0" class="input w-full rounded-xl text-xs" placeholder="不限" />
+                  </label>
+                </div>
+              </template>
+              <label class="block space-y-1">
+                <span class="text-mute">规则说明（可选）</span>
+                <input v-model="ruleDescription" class="input w-full rounded-xl text-xs" placeholder="例如：按每月实际有效卡号拆分，数量和文件名随数据变化" />
+              </label>
+              <div class="flex justify-end gap-2 pt-1">
+                <button type="button" class="btn-line h-8 px-3 py-0 text-xs" :disabled="savingRule" @click="editingRule = false">取消</button>
+                <button type="button" class="btn-ink h-8 gap-1 px-3.5 py-0 text-xs" :disabled="savingRule" @click="saveRuleEdit">
+                  <LoaderCircle v-if="savingRule" class="size-3.5 animate-spin" /><Check v-else class="size-3.5" />保存规则
+                </button>
+              </div>
+            </div>
+            <template v-else>
+              <div class="fi-tags">
+                <span class="inline-flex items-center rounded-lg bg-[#6265DC]/10 px-2.5 py-1 text-xs font-semibold text-[#6265DC]">{{ fileNode.mode === 'dynamic' ? '动态规则' : '固定文件' }}</span>
+                <span class="text-xs text-mute">{{ outputRuleSummary({ mode: fileNode.mode, pattern: fileNode.pattern, extensions: fileNode.extensions, min_count: fileNode.minCount, max_count: fileNode.maxCount, sample_names: fileNode.sampleNames, sample_count: fileNode.sampleCount }) }}</span>
+              </div>
+              <p v-if="fileNode.description" class="mt-2.5 text-xs leading-5 text-mute">{{ fileNode.description }}</p>
+              <div v-if="fileNode.sampleNames?.length" class="mt-2.5 flex flex-wrap gap-1.5">
+                <span v-for="sample in fileNode.sampleNames" :key="sample" class="flow-inspector-chip">{{ sample }}</span>
+                <span v-if="fileNode.sampleCount && fileNode.sampleCount > fileNode.sampleNames.length" class="flow-inspector-chip">等共 {{ fileNode.sampleCount }} 个</span>
+              </div>
+            </template>
+          </div>
+        </section>
+
         <p v-if="loadingFiles" class="flex items-center gap-2 py-4 text-xs text-mute" role="status"><LoaderCircle class="size-3.5 animate-spin text-[#6265dc]" />正在查找文件…</p>
-        <p v-if="!loadingFiles && !matchedFiles.length && !fileError" class="py-6 text-center text-sm text-faint">{{ fileNode.direction === 'input' ? '还没有文件' : context?.running ? '流程完成后可在这里查看' : '还没有生成文件' }}</p>
+        <p v-if="!loadingFiles && !matchedFiles.length && !fileError && fileNode.mode !== 'dynamic'" class="py-6 text-center text-sm text-faint">{{ fileNode.direction === 'input' ? '还没有文件' : context?.running ? '流程完成后可在这里查看' : '还没有生成文件' }}</p>
         <div v-if="fileError" class="rounded-xl bg-error/5 p-3 text-xs leading-6 text-error" role="alert"><p>{{ fileError }}</p><button type="button" class="mt-1 font-medium underline underline-offset-4" @click="fileRetry++">重新加载</button></div>
 
-        <div v-for="(file, index) in fileGroups" :key="file?.file_id ?? 'fields'" class="fi-file">
+        <!-- 批量多文件交付（>5 个）：紧凑列表 + 一键打包 ZIP，避免长面板卡顿 -->
+        <section v-if="matchedFiles.length > 5" class="fi-module" data-testid="file-batch-list">
+          <div class="fi-module-head">
+            <h4>已生成文件<small>{{ matchedFiles.length }}</small></h4>
+            <button type="button" class="btn-ink h-7 gap-1 px-2.5 py-0 text-xs" :disabled="zipping" @click="downloadAllMatchedZip">
+              <LoaderCircle v-if="zipping" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载
+            </button>
+          </div>
+          <div class="fi-card">
+            <ul class="fi-tiles max-h-[380px] overflow-y-auto">
+              <li v-for="file in matchedFiles" :key="file.file_id">
+                <span class="flex min-w-0 items-center gap-2"><Sheet class="size-4 shrink-0 text-faint" /><span class="fi-tile-name truncate" :title="file.filename">{{ file.filename }}</span></span>
+                <span class="fi-tile-tools">
+                  <button type="button" class="icon-btn size-7" :disabled="!!openingFile" title="查看文件" @click="preview(file)"><LoaderCircle v-if="openingFile === file.file_id" class="size-4 animate-spin" /><Eye v-else class="size-4" /></button>
+                  <a v-if="file.download_url" :href="file.download_url" class="icon-btn size-7" title="下载"><ArrowDownToLine class="size-4" /></a>
+                </span>
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <div v-for="(file, index) in (matchedFiles.length > 5 ? [] : fileGroups)" :key="file?.file_id ?? 'fields'" class="fi-file">
           <p v-if="file && matchedFiles.length > 1" class="fi-file-name" :title="file.filename">{{ file.filename }}</p>
           <template v-if="file">
             <section class="fi-module" data-testid="file-info">
@@ -574,7 +808,8 @@ function paramValue(value: unknown): string {
 
     <footer v-if="(fileNode && editable) || (step && aiSection)" class="flow-inspector-footer">
       <template v-if="fileNode">
-        <button type="button" class="btn-ink h-9 gap-1.5 px-4 py-0 text-[13px]" title="用 AI 修改文件名" @click="emit('edit', 'modify', { focus: 'name' })"><Pencil class="size-4" />AI 改名</button>
+        <button v-if="fileNode.mode !== 'dynamic'" type="button" class="btn-ink h-9 gap-1.5 px-4 py-0 text-[13px]" title="用 AI 修改文件名" @click="emit('edit', 'modify', { focus: 'name' })"><Pencil class="size-4" />AI 改名</button>
+        <button v-else type="button" class="btn-ink h-9 gap-1.5 px-4 py-0 text-[13px]" title="用 AI 调整输出规则或产物" @click="emit('edit', 'modify')"><Pencil class="size-4" />AI 修改</button>
         <button type="button" class="btn-ink h-9 gap-1.5 px-4 py-0 text-[13px]" title="从流程中删除" @click="emit('edit', 'remove')"><Trash2 class="size-4" />删除</button>
       </template>
       <button v-else type="button" class="btn-ink h-9 gap-1.5 px-4 py-0 text-[13px]" title="用 AI 修改这一步" @click="emit('edit', 'modify', { focus: aiFocus })"><Pencil class="size-4" />AI 修改</button>

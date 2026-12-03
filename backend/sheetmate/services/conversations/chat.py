@@ -529,7 +529,7 @@ async def _run_chat_body(job: Job, user_id: int, conversation_id: str, message: 
             name = event.get("table", {}).get("name")
             if name and analysis.ws.exists(name):
                 await asyncio.to_thread(analysis.publish, name)
-        await checkpoint(force=event["type"] != "text_chunk" and event["type"] not in {"thinking", "recipe_thinking"})
+        await checkpoint(force=event["type"] not in {"text_chunk", "thinking", "recipe_thinking", "file", "table"})
         await job.emit(event)
 
     async def finalize_deliveries(answer: str) -> str:
@@ -552,6 +552,7 @@ async def _run_chat_body(job: Job, user_id: int, conversation_id: str, message: 
             except Exception as exc:
                 summary = f"最终交付核对失败：{str(exc).strip()[:200] or type(exc).__name__}"
             status = "confirmed" if confirmed else "unverified"
+        prepared_delivery = control.snapshot(control.runtime.state if control.runtime else None) if control and confirmed else None
         with session_scope() as db:
             replaced = file_service.finalize_delivery(db, conversation_id=conversation_id,
                 candidate_file_ids=list(delivery_candidates), final_file_ids=finals if confirmed else [], summary=summary,
@@ -563,7 +564,8 @@ async def _run_chat_body(job: Job, user_id: int, conversation_id: str, message: 
             if control and confirmed:
                 # File replacement and its recovery receipt share one commit.
                 # Recovery must never repeat selection after a successful swap.
-                durable_delivery = control.snapshot(control.runtime.state if control.runtime else None)
+                durable_delivery = prepared_delivery
+                assert durable_delivery is not None
                 durable_delivery["delivery_manifest"] = deepcopy(manifest)
                 durable_delivery.setdefault("ui", {})["delivery_finished"] = True
                 persisted = execution_state.save_checkpoint(db, job.execution_id, durable_delivery,

@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from sheetmate.api.deps import current_user, sse_response
+from sheetmate.api.deps import current_user, resolve_user, sse_response
 from sheetmate.db.session import get_db, session_scope
 from sheetmate.db.models import Run, User
 from sheetmate.core.observability.conversation_log import (
@@ -59,7 +59,7 @@ class ConversationLogRoute(APIRoute):
                 conversation_id = request.path_params.get("conversation_id")
                 try:
                     with session_scope() as db:
-                        user = current_user(db=db, sm_session=request.cookies.get(COOKIE_NAME))
+                        user = resolve_user(db, request.cookies.get(COOKIE_NAME))
                         conv_service.get_conversation(db, user, conversation_id)
                 except ServiceError:
                     raise exc
@@ -107,12 +107,14 @@ def get_conversation(conversation_id: str, db: Session = Depends(get_db), user: 
 
 
 @router.get("/{conversation_id}/events")
-async def conversation_events(conversation_id: str, job_id: str, request: Request, db: Session = Depends(get_db),
+async def conversation_events(conversation_id: str, job_id: str, request: Request,
                               user: User = Depends(current_user), snapshot: bool = False):
-    conv = conv_service.get_conversation(db, user, conversation_id)
-    if conv.customer_id:
-        require_customer(db, user, conv.customer_id)
-    job = jobs.get(conv.id)
+    with session_scope() as db:
+        conv = conv_service.get_conversation(db, user, conversation_id)
+        if conv.customer_id:
+            require_customer(db, user, conv.customer_id)
+        conv_id = conv.id
+    job = jobs.get(conv_id)
     if job is None or job.id != job_id:
         raise Conflict("任务状态已更新，请重新加载对话")
     return sse_response(job, snapshot=snapshot, last_event_id=request.headers.get("last-event-id"))
@@ -126,11 +128,14 @@ def update_conversation(conversation_id: str, body: UpdateBody, db: Session = De
 
 
 @router.delete("/{conversation_id}")
-async def delete_conversation(conversation_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
-    conv = conv_service.get_conversation(db, user, conversation_id)
-    run_ids = list(db.scalars(select(Run.id).where(Run.conversation_id == conversation_id)))
+async def delete_conversation(conversation_id: str, user: User = Depends(current_user)) -> dict[str, Any]:
+    with session_scope() as db:
+        conv_service.get_conversation(db, user, conversation_id)
+        run_ids = list(db.scalars(select(Run.id).where(Run.conversation_id == conversation_id)))
     await jobs.stop_and_wait([conversation_id, *(f"run:{run_id}" for run_id in run_ids)])
-    conv_service.delete_conversation(db, conv)
+    with session_scope() as db:
+        conv = conv_service.get_conversation(db, user, conversation_id)
+        conv_service.delete_conversation(db, conv)
     return {"ok": True}
 
 
@@ -207,9 +212,10 @@ def set_table_role(conversation_id: str, name: str, body: RoleBody, source_conve
 
 
 @router.get("/{conversation_id}/privacy")
-async def privacy_overview(conversation_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
+async def privacy_overview(conversation_id: str, user: User = Depends(current_user)) -> dict[str, Any]:
     """详情面板「脱敏」tab：这个会话的文件脱敏情况和最近的处理记录。"""
-    conv_service.get_conversation(db, user, conversation_id)
+    with session_scope() as db:
+        conv_service.get_conversation(db, user, conversation_id)
     privacy_service.identify_pending_outputs(conversation_id)       # 还没识别的结果文件（比如旧会话里的）补上
     return {"ok": True, "privacy": await asyncio.to_thread(privacy_service.overview, user, conversation_id)}
 

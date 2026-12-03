@@ -1,17 +1,20 @@
 <script setup lang="ts">
 /** 客户/会话资源与单次回答的处理流程；表名按来源工作区定位。 */
-import { Download, Eye, FileCheck2, Sheet, Maximize2, SquareArrowOutUpRight, Trash2 } from '@lucide/vue'
+import { Download, Eye, FileArchive, FileCheck2, LoaderCircle, Sheet, Maximize2, SquareArrowOutUpRight, Trash2 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { conversationApi, fileApi } from '@/api'
+import { errorText } from '@/api/http'
 import type { ConversationDetail, FileInfo, RecipeBrief, RecipeFlowData, TableBrief } from '@/api/types'
 import WorkspaceEmptyIcon from '@/components/brand/WorkspaceEmptyIcon.vue'
 import RecipeFlow from '@/components/recipe/RecipeFlow.vue'
 import type { RecipeProgress, UiMessage } from '@/composables/chatModel'
 import { executionFileGroups, executionRecipeSections, executionTableKey, executionTables } from '@/composables/executionPresentation'
+import { isArchiveFile } from '@/composables/filePresentation'
 import { progressFlow } from '@/composables/recipeFlow'
 import { useConfirm } from '@/composables/useConfirm'
 import { usePrivacyStatus } from '@/composables/usePrivacyStatus'
+import { useToast } from '@/composables/useToast'
 import ExecutionPrivacy from './ExecutionPrivacy.vue'
 import PrivacyStatusIcon from './PrivacyStatusIcon.vue'
 import ExecutionUsage from './ExecutionUsage.vue'
@@ -31,6 +34,19 @@ const emit = defineEmits<{
   'update:width': [width: number]
 }>()
 const { confirmDelete } = useConfirm()
+const toast = useToast()
+const downloadingGroup = ref<string | null>(null)
+async function downloadGroupZip(groupKey: string, files: FileInfo[]) {
+  if (downloadingGroup.value || files.length < 2) return
+  downloadingGroup.value = groupKey
+  try {
+    await fileApi.downloadZip(files.map((file) => file.file_id))
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    downloadingGroup.value = null
+  }
+}
 const tab = computed({ get: () => props.activeTab, set: (value: Tab) => emit('update:activeTab', value) })
 const tabs = [
   { key: 'recipes', label: '流程' }, { key: 'files', label: '文件' },
@@ -287,11 +303,26 @@ onBeforeUnmount(() => {
 
       <template v-else-if="tab === 'files'">
         <div v-for="group in fileGroups" :key="group.key" class="mb-5">
-          <div class="label-mini mb-2 flex items-center gap-2">{{ group.label }}<span class="font-normal tabular-nums tracking-normal">{{ group.files.length }}</span></div>
+          <div class="label-mini mb-2 flex items-center gap-2">
+            <span>{{ group.label }}</span>
+            <span class="font-normal tabular-nums tracking-normal">{{ group.files.length }}</span>
+            <button
+              v-if="group.key === 'output' && group.files.length >= 2"
+              type="button"
+              class="btn-text ml-auto h-6 gap-1 px-1.5 text-[11px] font-medium text-ink"
+              :disabled="downloadingGroup === group.key"
+              @click="downloadGroupZip(group.key, group.files)"
+            >
+              <LoaderCircle v-if="downloadingGroup === group.key" class="size-3 animate-spin" /><Download v-else class="size-3" />
+              {{ downloadingGroup === group.key ? '打包中…' : '打包下载' }}
+            </button>
+          </div>
           <div v-for="file in group.files" :key="file.file_id" class="mb-1.5 flex items-center gap-2.5 rounded-xl border border-line/80 bg-white px-3 py-2 transition hover:border-ink/20">
-            <FileCheck2 v-if="file.kind === 'expected'" class="size-4 shrink-0 text-[#4a4743]" />
+            <FileArchive v-if="isArchiveFile(file)" class="size-4 shrink-0 text-[#4a4743]" />
+            <FileCheck2 v-else-if="file.kind === 'expected'" class="size-4 shrink-0 text-[#4a4743]" />
             <Sheet v-else class="size-4 shrink-0" :class="file.kind === 'output' ? 'text-ink' : 'text-[#4a4743]'" />
-            <button type="button" class="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :title="file.filename" :aria-label="`查看 ${file.filename}`" @click="emit('openFile', file)">{{ file.filename }}</button>
+            <a v-if="isArchiveFile(file)" :href="file.download_url" class="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :title="file.filename">{{ file.filename }}</a>
+            <button v-else type="button" class="min-w-0 flex-1 truncate rounded text-left text-[13px] font-medium underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :title="file.filename" :aria-label="`查看 ${file.filename}`" @click="emit('openFile', file)">{{ file.filename }}</button>
             <div class="-mr-1.5 flex shrink-0 items-center">
               <PrivacyStatusIcon :status="privacy[file.file_id]" :file="file" :conversation-id="detail?.id" class="size-7" />
               <a :href="file.download_url" class="icon-btn size-7" :aria-label="`下载 ${file.filename}`" title="下载"><Download class="size-4" /></a>

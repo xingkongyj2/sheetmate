@@ -75,7 +75,7 @@ def _tool_show_files(args: dict[str, Any], ctx: AgentContext) -> ToolResult:
     if not files:
         return ToolResult("没有找到符合范围的文件。", summary="没有可查看的文件")
 
-    public_fields = {"file_id", "filename", "kind", "kind_label", "size", "customer_id", "conversation_id", "run_id", "created_at", "sheets", "media_type", "preview_url", "intermediate", "delivery_status"}
+    public_fields = {"file_id", "filename", "kind", "kind_label", "size", "customer_id", "conversation_id", "run_id", "created_at", "sheets", "media_type", "preview_url", "archive", "entry_count", "intermediate", "delivery_status"}
     events = [{"type": "file", **{key: value for key, value in item.items() if key in public_fields},
                "download_url": f"/api/files/{item['file_id']}/download", "explicit": True} for item in files]
     summary = f"可查看和下载 {len(files)} 个文件。"

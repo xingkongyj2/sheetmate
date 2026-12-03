@@ -46,6 +46,7 @@ async function submit() {
   <AuthStage :mood="hidingEyes ? 'happy' : 'idle'" full-screen>
     <RouterLink
       :to="{ name: 'showcase' }"
+      target="_blank"
       class="absolute right-6 top-6 inline-flex items-center gap-1 rounded-full border border-line bg-white/90 px-3 py-1.5 text-xs font-medium text-mute transition hover:border-ink/30 hover:text-ink"
     >
       产品展示

@@ -49,19 +49,23 @@ def me(user: User = Depends(current_user)) -> dict[str, Any]:
 
 
 @router.put("/profile")
-def update_profile(body: ProfileBody, user: User = Depends(current_user)) -> dict[str, Any]:
+def update_profile(body: ProfileBody, db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
     """引导页（你的岗位 / 主要场景）和昵称。"""
+    target = db.get(User, user.id)
+    assert target is not None
     if body.display_name is not None and body.display_name.strip():
-        user.display_name = body.display_name.strip()[:40]
+        target.display_name = body.display_name.strip()[:40]
     if body.avatar is not None:
-        auth_service.set_avatar(user, body.avatar)
+        auth_service.set_avatar(target, body.avatar)
     if body.profile is not None:
-        user.profile = {**(user.profile or {}), **{k: v for k, v in body.profile.items() if k != "avatar"}}
-    return {"ok": True, "user": auth_service.user_dict(user)}
+        target.profile = {**(target.profile or {}), **{k: v for k, v in body.profile.items() if k != "avatar"}}
+    return {"ok": True, "user": auth_service.user_dict(target)}
 
 
 @router.put("/password")
-def change_password(body: PasswordBody, user: User = Depends(current_user)) -> dict[str, Any]:
+def change_password(body: PasswordBody, db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
     """修改自己的密码：要先输对当前密码。"""
-    auth_service.change_password(user, body.current_password, body.new_password)
+    target = db.get(User, user.id)
+    assert target is not None
+    auth_service.change_password(target, body.current_password, body.new_password)
     return {"ok": True}

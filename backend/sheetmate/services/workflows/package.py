@@ -78,7 +78,10 @@ def _fence(code: str, language: str) -> str:
 
 
 def _step_reference(step: Any) -> str:
-    """一步的实现，仅供参考：SQL / 脚本原文，公式写名称和参数。"""
+    """一步的实现，仅供参考：逻辑描述、SQL / 脚本原文，公式写名称和参数。"""
+    if step.kind == "logic":
+        instruction = str(step.params.get("instruction") or step.description or "").strip()
+        return f"逻辑描述（每次运行时结合当次输入灵活生成处理逻辑）：\n\n{instruction}" if instruction else ""
     if step.kind == "python":
         try:
             return _fence(resolve_script_code(step.params), "python")
@@ -231,7 +234,10 @@ def build_logic(recipe: Recipe, *, summary: str, memories: list[str], mapping: d
         columns = f"，列：{'、'.join(sheet.columns)}" if sheet.columns else ""
         lines.append(f"- 工作表「{sheet.name}」{columns}" + (f"：{sheet.description.strip()}" if sheet.description.strip() else ""))
     for item in recipe.flow().get("output_files", []):
-        if item.get("name") and item["name"] not in output_names:
+        if item.get("mode") == "dynamic":
+            desc = item.get("description") or item.get("pattern") or "动态文件"
+            lines.append(f"- 流程动态输出规则「{item.get('name') or '动态输出'}」：{desc}")
+        elif item.get("name") and item["name"] not in output_names:
             lines.append(f"- 流程当前声明的交付文件名：「{item['name']}」")
     lines.append("")
 
@@ -310,13 +316,25 @@ def _arc_names(records: list[FileRecord], folder: str) -> list[tuple[FileRecord,
     return result
 
 
+def _cap_dynamic_outputs(recipe: Recipe, inputs: list[FileRecord], outputs: list[FileRecord]) -> list[FileRecord]:
+    """动态多文件流程（如 1 拆上百个子卡）导出流程包时仅附带少量样例输出，避免超限报错。"""
+    if len(inputs) + len(outputs) <= MAX_PACKAGE_FILES:
+        return outputs
+    has_dynamic = any(item.get("mode") == "dynamic" for item in recipe.flow().get("output_files", []))
+    if not has_dynamic:
+        return outputs
+    budget = max(1, min(10, MAX_PACKAGE_FILES - len(inputs)))
+    return outputs[:budget]
+
+
 def build_exact_package(recipe: Recipe, inputs: list[FileRecord], outputs: list[FileRecord], *,
                         definition: dict[str, Any]) -> bytes:
     """打包完整流程包（mode=exact）：流程包.json + 流程定义.json + 样例输入/输出文件，专用于客户页直接无损导入。"""
-    declared = {str(item.get("name")) for item in recipe.flow().get("output_files", []) if item.get("name")}
-    inputs, outputs = _distinct(inputs), _distinct(outputs, prefer=declared)
+    flow_outputs = recipe.flow().get("output_files", [])
+    declared = {str(item.get("name")) for item in flow_outputs if item.get("name") and item.get("mode") != "dynamic"}
+    inputs, outputs = _distinct(inputs), _cap_dynamic_outputs(recipe, inputs, _distinct(outputs, prefer=declared))
     input_items, output_items = _arc_names(inputs, INPUT_DIR), _arc_names(outputs, OUTPUT_DIR)
-    if len(output_items) == 1 and len(declared) == 1:
+    if len(output_items) == 1 and len(declared) == 1 and len(flow_outputs) == 1:
         (record, arc), name = output_items[0], next(iter(declared))
         safe = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
         output_items = [(record, f"{OUTPUT_DIR}/{safe or PurePosixPath(arc).name}")]
@@ -348,10 +366,11 @@ def build_exact_package(recipe: Recipe, inputs: list[FileRecord], outputs: list[
 def build_package(recipe: Recipe, inputs: list[FileRecord], outputs: list[FileRecord], *, summary: str,
                   memories: list[str], mapping: dict[str, list[str]]) -> bytes:
     """打包对话重建包（mode=rebuild）：处理逻辑.md + 样例输入输出，拖入聊天页由 AI 重建执行。"""
-    declared = {str(item.get("name")) for item in recipe.flow().get("output_files", []) if item.get("name")}
-    inputs, outputs = _distinct(inputs), _distinct(outputs, prefer=declared)
+    flow_outputs = recipe.flow().get("output_files", [])
+    declared = {str(item.get("name")) for item in flow_outputs if item.get("name") and item.get("mode") != "dynamic"}
+    inputs, outputs = _distinct(inputs), _cap_dynamic_outputs(recipe, inputs, _distinct(outputs, prefer=declared))
     input_items, output_items = _arc_names(inputs, INPUT_DIR), _arc_names(outputs, OUTPUT_DIR)
-    if len(output_items) == 1 and len(declared) == 1:
+    if len(output_items) == 1 and len(declared) == 1 and len(flow_outputs) == 1:
         # 流程只交付一个文件：样例结果就用流程现在声明的文件名，和流程图上看到的一致（旧结果可能是改名之前生成的）。
         (record, arc), name = output_items[0], next(iter(declared))
         safe = re.sub(r"[\\/:*?\"<>|]+", "_", name).strip()

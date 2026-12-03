@@ -15,7 +15,12 @@ from sheetmate.engine.scripts.store import resolve_script_code, script_params
 from sheetmate.engine.tables.sql import sanitize_table_name, sql_base_table_nodes
 from sheetmate.engine.tables.workspace import Workspace
 from sheetmate.recipe.learning.learner import InputMeta, LearnContext, build_inputs
+from sheetmate.recipe.definition.output_rules import (
+    infer_script_output_declaration,
+    normalize_output_file_rules,
+)
 from sheetmate.recipe.definition.schema import (
+    LOGIC_FORMULA_ID,
     REMOVED_OUTPUT_REFS,
     OutputSheet,
     Recipe,
@@ -67,17 +72,27 @@ def _ref(value: str, names: dict[str, str]) -> str:
 
 def _params(step: RecipeStep, names: dict[str, str], library: FormulaLibrary) -> dict[str, Any]:
     params = json.loads(json.dumps(step.params, ensure_ascii=False))
-    if step.formula == "python_script":
+    if step.formula in {"python_script", LOGIC_FORMULA_ID} or step.kind in {"python", "logic"}:
         bindings = params.get("table_bindings") or {name: name for name in params.get("input_tables") or []}
-        params["table_bindings"] = {key: names.get(value, value) for key, value in bindings.items()}
-        params["input_tables"] = list(dict.fromkeys(params["table_bindings"].values()))
-        params["input_files"] = {key: _ref(value, names) for key, value in (params.get("input_files") or {}).items()}
+        if bindings or "table_bindings" in params:
+            params["table_bindings"] = {key: names.get(value, value) for key, value in bindings.items()}
+            params["input_tables"] = list(dict.fromkeys(params["table_bindings"].values()))
+        elif "input_tables" in params:
+            params["input_tables"] = [names.get(value, value) for value in (params.get("input_tables") or [])]
+        if "input_files" in params:
+            params["input_files"] = {key: _ref(value, names) for key, value in (params.get("input_files") or {}).items()}
         if "output_tables" in params:
             params["output_tables"] = {key: names.get(value, value) for key, value in (params.get("output_tables") or {}).items()}
-        params["file_tables"] = {names.get(key, key): {**value, "ref": _ref(value["ref"], names)}
-                                 for key, value in (params.get("file_tables") or {}).items()}
+        if "file_tables" in params:
+            params["file_tables"] = {names.get(key, key): {**value, "ref": _ref(value["ref"], names)}
+                                     for key, value in (params.get("file_tables") or {}).items()}
         if "output_files" in params:
             params["output_files"] = [{**value, "ref": _ref(value["ref"], names)} for value in params["output_files"]]
+        if isinstance(params.get("output_file_rules"), list):
+            params["output_file_rules"] = [
+                {**rule, "ref": _ref(rule["ref"], names)} if isinstance(rule, dict) and rule.get("ref") else rule
+                for rule in params["output_file_rules"]
+            ]
         if params.get("workbook_export"):
             for spec in params["workbook_export"].get("output_spec", []):
                 spec["source"] = names.get(spec["source"], spec["source"])
@@ -367,7 +382,7 @@ def drop_file_backed_outputs(recipe: Recipe) -> list[str]:
     重放就会交付两份：脚本自己的文件，加上按输出表另外导出的工作簿。文件已经是交付物，输出表就不需要了。"""
     backed: set[str] = set()
     for step in recipe.steps:
-        if step.kind != "python":
+        if step.kind not in {"python", "logic"}:
             continue
         declared = step.params.get("output_files")
         delivered = ({item.get("ref") for item in declared if isinstance(item, dict)} if isinstance(declared, list)
@@ -397,6 +412,7 @@ def compile_script(ws: Workspace, library: FormulaLibrary, *, run_id: str, code:
                    file_tables: dict[str, dict[str, Any]], file_resolver: FileResolver,
                    display_tables: list[str] | None = None,
                    output_files: list[dict[str, str]] | None = None,
+                   output_file_rules: list[dict[str, Any]] | None = None,
                    customer_id: str | None = None, conversation_id: str | None = None,
                    field_mapping: dict[str, list[str]] | None = None,
                    script_id: str | None = None, script_title: str = "") -> Recipe:
@@ -404,16 +420,24 @@ def compile_script(ws: Workspace, library: FormulaLibrary, *, run_id: str, code:
     bindings = {table: compiler.table(table) for table in input_tables}
     files = {alias: compiler.file(file_id) for alias, file_id in input_files.items()}
     output = sanitize_table_name("脚本_" + run_id)
-    params = {"code": code, "input_tables": list(dict.fromkeys(bindings.values())),
-              "table_bindings": bindings, "input_files": files, "output_tables": output_tables,
-              "file_tables": file_tables}
+    params: dict[str, Any] = {"code": code, "input_tables": list(dict.fromkeys(bindings.values())),
+                              "table_bindings": bindings, "input_files": files, "output_tables": output_tables,
+                              "file_tables": file_tables}
     if script_id:
         params["script_id"] = script_id
     if script_title:
         params["script_title"] = script_title
     params = script_params(params, title=script_title or description or "Python 处理")
-    if output_files is not None:
-        params["output_files"] = [{"name": item["name"], "ref": item["ref"]} for item in output_files]
+    if output_file_rules is not None:
+        normalized_rules = [rule.model_dump(mode="json") for rule in normalize_output_file_rules(output_file_rules, step_output=output)]
+        params["output_file_rules"] = normalized_rules
+        if output_files is not None:
+            params["output_files"] = [{"name": item["name"], "ref": item["ref"]} for item in output_files]
+    elif output_files is not None:
+        fixed_files, inferred_rules = infer_script_output_declaration(code, output_files)
+        params["output_files"] = fixed_files
+        if inferred_rules:
+            params["output_file_rules"] = inferred_rules
     compiler.append(RecipeStep(id=1, name=params["script_title"], kind="python", formula="python_script",
                               output=output, description=description, explanation="保存实际执行的代码、输入依赖与校验",
                               params=params))
@@ -423,6 +447,97 @@ def compile_script(ws: Workspace, library: FormulaLibrary, *, run_id: str, code:
                              conversation_id=conversation_id, field_mapping=field_mapping, outputs=outputs)
     recipe.metadata["last_run"] = {"run_id": run_id, "status": "success"}
     return recipe
+
+
+def build_logic_recipe(
+    *,
+    name: str,
+    instruction: str,
+    description: str = "",
+    inputs: list[RecipeInput] | None = None,
+    output_file_rules: list[dict[str, Any]] | None = None,
+    customer_id: str | None = None,
+    conversation_id: str | None = None,
+    field_mapping: dict[str, list[str]] | None = None,
+    created_by: str = "human",
+    step_name: str = "",
+    input_bindings: dict[str, Any] | None = None,
+) -> Recipe:
+    """构建一条以「逻辑描述」为核心步骤的可复用流程（运行时按当前输入动态生成处理逻辑）。"""
+    clean_instruction = str(instruction or "").strip()
+    if not clean_instruction:
+        raise ValueError("逻辑描述不能为空")
+    recipe_inputs = list(inputs or [])
+    if not recipe_inputs:
+        recipe_inputs = [
+            RecipeInput(
+                alias="输入文件",
+                kind="file",
+                description="待处理的原始数据文件",
+                file_pattern="*",
+            )
+        ]
+    output_ns = "逻辑输出"
+    input_tables = [inp.alias for inp in recipe_inputs if inp.kind == "table"]
+    input_files = {inp.alias: inp.alias for inp in recipe_inputs if inp.kind == "file"}
+    rules_raw = output_file_rules if output_file_rules is not None else [
+        {
+            "mode": "dynamic",
+            "name": "动态输出文件",
+            "pattern": "*",
+            "extensions": [],
+            "min_count": 1,
+            "max_count": None,
+            "description": "随每月输入数据生成个数和文件名不固定的结果文件",
+        }
+    ]
+    normalized_rules = [rule.model_dump(mode="json") for rule in normalize_output_file_rules(rules_raw, step_output=output_ns)]
+    fixed_files = [
+        {"name": rule["name"], "ref": rule.get("ref") or f"{output_ns}/{rule['name']}"}
+        for rule in normalized_rules
+        if rule.get("mode") == "fixed" and rule.get("name")
+    ]
+    step_params: dict[str, Any] = {
+        "instruction": clean_instruction,
+        "input_tables": input_tables,
+        "input_files": input_files,
+        "output_tables": {},
+        "output_files": fixed_files,
+        "output_file_rules": normalized_rules,
+    }
+    short_desc = description.strip() or clean_instruction.splitlines()[0][:160]
+    step = RecipeStep(
+        id=1,
+        name=step_name.strip() or name.strip() or "按逻辑描述处理",
+        kind="logic",
+        action="custom",
+        formula=LOGIC_FORMULA_ID,
+        formula_kind="builtin",
+        params=step_params,
+        output=output_ns,
+        description=short_desc,
+        explanation="每次执行时根据当次输入数据与这段处理描述灵活生成并运行处理逻辑",
+        confidence=1.0,
+    )
+    learned_from: dict[str, Any] = {
+        "from": "logic_description",
+        "conversation_id": conversation_id,
+        "input_files": list(dict.fromkeys(inp.source_file for inp in recipe_inputs if inp.source_file)),
+    }
+    if input_bindings:
+        learned_from["input_bindings"] = dict(input_bindings)
+    return Recipe(
+        name=shorten_recipe_name(name),
+        description=short_desc,
+        customer_id=customer_id,
+        created_by="human" if created_by == "human" else "ai",
+        inputs=recipe_inputs,
+        field_mapping=dict(field_mapping or {}),
+        steps=[step],
+        output_spec=[],
+        learned_from=learned_from,
+        metadata={"requirement": clean_instruction, "explicit_outputs": True},
+    )
 
 
 def with_workbook_export(recipe: Recipe, filename: str, *, plain: bool = False) -> tuple[Recipe, str]:

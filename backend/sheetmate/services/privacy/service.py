@@ -700,6 +700,17 @@ async def identify_uploaded(file_id: str, *, source: str = "upload") -> None:
 
 
 _output_tasks: set[asyncio.Task] = set()      # 持有后台任务的引用，防止被垃圾回收
+_output_semaphores: dict[int, asyncio.Semaphore] = {}
+
+
+def _output_semaphore() -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    semaphore = _output_semaphores.get(loop_id)
+    if semaphore is None:
+        if len(_output_semaphores) > 16:
+            _output_semaphores.clear()
+        semaphore = _output_semaphores[loop_id] = asyncio.Semaphore(FILE_PARALLEL)
+    return semaphore
 
 
 def identify_pending_outputs(conversation_id: str) -> int:
@@ -729,7 +740,8 @@ _output_scheduled: set[str] = set()
 
 async def _identify_output(file_id: str) -> None:
     try:
-        await identify_uploaded(file_id, source="chat")
+        async with _output_semaphore():
+            await identify_uploaded(file_id, source="chat")
     finally:
         _output_scheduled.discard(file_id)
 

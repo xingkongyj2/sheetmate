@@ -1,12 +1,13 @@
 <script setup lang="ts">
 /** 文件页里的一行文件：预览、改名、下载、删除。输入文件和输出文件共用；改名只改名字，扩展名固定。 */
-import { Check, Download, FileCheck2, Sheet, LoaderCircle, Pencil, Trash2, X } from '@lucide/vue'
+import { Check, Download, FileArchive, FileCheck2, Sheet, LoaderCircle, Pencil, Trash2, X } from '@lucide/vue'
 import { computed, nextTick, ref } from 'vue'
 
 import { errorText } from '@/api/http'
 import type { FileInfo, PrivacyFileStatus } from '@/api/types'
 import PrivacyStatusIcon from '@/components/chat/PrivacyStatusIcon.vue'
 import { timeAgo } from '@/composables/chatModel'
+import { isArchiveFile } from '@/composables/filePresentation'
 
 const props = defineProps<{
   file: FileInfo
@@ -78,7 +79,13 @@ async function save() {
       </div>
     </form>
     <div v-else class="flex items-center gap-3">
-      <button type="button" class="flex min-w-0 flex-1 items-center gap-2.5 rounded text-left underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ink" :title="file.filename" :aria-label="`预览 ${file.filename}`" @click="emit('preview', file)">
+      <a v-if="isArchiveFile(file)" :href="file.download_url" class="flex min-w-0 flex-1 items-center gap-2.5 rounded text-left underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ink" :title="file.filename" :aria-label="`下载 ${file.filename}`">
+        <span class="flex size-7 shrink-0 items-center justify-center rounded-lg bg-paper transition group-hover:bg-white">
+          <FileArchive class="size-4 text-[#4a4743]" />
+        </span>
+        <span class="truncate text-sm font-semibold text-ink">{{ file.filename }}</span>
+      </a>
+      <button v-else type="button" class="flex min-w-0 flex-1 items-center gap-2.5 rounded text-left underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ink" :title="file.filename" :aria-label="`预览 ${file.filename}`" @click="emit('preview', file)">
         <span class="flex size-7 shrink-0 items-center justify-center rounded-lg bg-paper transition group-hover:bg-white">
           <FileCheck2 v-if="file.kind === 'expected'" class="size-4 text-[#4a4743]" />
           <Sheet v-else class="size-4 text-[#4a4743]" />

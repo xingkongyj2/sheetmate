@@ -20,6 +20,7 @@ MAX_ROWS = 100_000
 MAX_COLUMNS = 256
 MAX_CELLS = 1_000_000
 MAX_FILES = 20
+DEFAULT_MAX_DELIVER_FILES = 500
 
 
 def encode_value(value):
@@ -132,11 +133,12 @@ def decode_frame(data):
     return pd.DataFrame(decoded, columns=columns)
 
 
-def delivery_names(items, output_root):
+def delivery_names(items, output_root, *, maximum: int = DEFAULT_MAX_DELIVER_FILES):
     """只登记显式选中的顶层文件；同目录其他文件始终视为运行临时文件。"""
-    if not isinstance(items, list) or len(items) > MAX_FILES:
-        raise ValueError("deliver_files 必须是最多 20 个文件的列表")
+    if not isinstance(items, list) or len(items) > maximum:
+        raise ValueError(f"deliver_files 必须是最多 {maximum} 个文件的列表；文件更多时可打包为 .zip 交付")
     names = []
+    seen = set()
     for item in items:
         if not isinstance(item, (str, Path)) or not str(item):
             raise ValueError("deliver_files 只能包含 OUTPUT_DIR 下的文件 Path 或文件名")
@@ -151,8 +153,9 @@ def delivery_names(items, output_root):
             name = str(path)
         if name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
             raise ValueError("deliver_files 中的文件名无效")
-        if name in names:
+        if name in seen:
             raise ValueError("deliver_files 不能重复选择同一文件")
+        seen.add(name)
         names.append(name)
     return names
 
@@ -167,7 +170,7 @@ def displayed_table_names(items, tables):
     return items
 
 
-def _limits(seconds):
+def _limits(seconds, *, max_file_bytes: int = 64 * 1024 * 1024):
     try:
         import resource
     except ImportError:
@@ -182,10 +185,11 @@ def _limits(seconds):
         except (ValueError, OSError):
             pass
 
+    fsize = max(64 * 1024 * 1024, int(max_file_bytes))
     _apply("RLIMIT_CORE", (0, 0))
     _apply("RLIMIT_CPU", (max(1, math.ceil(seconds)), max(2, math.ceil(seconds) + 1)))
-    _apply("RLIMIT_FSIZE", (64 * 1024 * 1024, 64 * 1024 * 1024))
-    _apply("RLIMIT_NOFILE", (128, 128))
+    _apply("RLIMIT_FSIZE", (fsize, fsize))
+    _apply("RLIMIT_NOFILE", (512, 512))
     _apply("RLIMIT_NPROC", (1, 1))
     # macOS 的 RLIMIT_AS 对当前 Python/NumPy 不可靠；父进程另外监测实际 RSS。
     if sys.platform.startswith("linux"):
@@ -237,7 +241,9 @@ def _block_linux_process_creation():
 def main():
     root = Path(sys.argv[1]).resolve()
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
-    _limits(float(manifest["timeout_seconds"]))
+    max_deliver_files = max(1, int(manifest.get("max_deliver_files", DEFAULT_MAX_DELIVER_FILES)))
+    max_output_file_bytes = int(manifest.get("max_output_file_bytes", 256 * 1024 * 1024))
+    _limits(float(manifest["timeout_seconds"]), max_file_bytes=max_output_file_bytes)
     checks = []
 
     def check(condition, message):
@@ -262,7 +268,7 @@ def main():
             raise ValueError("result_tables 必须是最多 20 张表的字典")
         response["tables"] = {str(name): encode_frame(frame) for name, frame in output_tables.items()}
         response["display_tables"] = displayed_table_names(scope.get("display_tables"), response["tables"])
-        response["deliver_files"] = delivery_names(scope.get("deliver_files"), root / "outputs")
+        response["deliver_files"] = delivery_names(scope.get("deliver_files"), root / "outputs", maximum=max_deliver_files)
         if sum(len(data["rows"]) * len(data["columns"]) for data in response["tables"].values()) > MAX_CELLS:
             raise ValueError("全部结果表累计不能超过 1000000 个单元格")
         result = scope.get("result", {})

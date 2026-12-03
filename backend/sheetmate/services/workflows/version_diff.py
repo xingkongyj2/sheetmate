@@ -16,7 +16,7 @@ from sheetmate.engine.scripts.store import resolve_script_code
 from sheetmate.services.workflows import service as recipe_service
 
 MAX_DIFF_LINES = 600
-_CODE_KEYS = {"script_id", "script_title", "script_filename", "code", "sql"}
+_CODE_KEYS = {"script_id", "script_title", "script_filename", "code", "sql", "instruction"}
 
 
 def version_changes(db: Session, recipe_id: str, version: int) -> dict[str, Any]:
@@ -101,7 +101,14 @@ def _inputs(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[s
 
 
 def _tool_label(step: dict[str, Any]) -> str:
-    kind = step.get("kind") or ("python" if step.get("formula") == "python_script" else "sql" if step.get("formula") == "custom_sql" else "formula")
+    kind = step.get("kind") or (
+        "logic" if step.get("formula") == "logic_description" else
+        "python" if step.get("formula") == "python_script" else
+        "sql" if step.get("formula") == "custom_sql" else
+        "formula"
+    )
+    if kind == "logic":
+        return "逻辑描述"
     if kind == "python":
         return "Python 脚本"
     if kind == "sql":
@@ -110,8 +117,11 @@ def _tool_label(step: dict[str, Any]) -> str:
 
 
 def _code(step: dict[str, Any]) -> tuple[str, str]:
-    """(语言, 代码)：Python 脚本读脚本文件（读不到就用内联代码），SQL 读 sql。"""
+    """(语言, 代码/描述)：逻辑描述读 instruction，Python 脚本读脚本文件（读不到就用内联代码），SQL 读 sql。"""
     params = step.get("params") or {}
+    if (step.get("kind") or "") == "logic" or step.get("formula") == "logic_description":
+        text = _text(params.get("instruction") or step.get("description"))
+        return ("markdown", text) if text else ("", "")
     if (step.get("kind") or "") == "python" or params.get("script_id") or params.get("code"):
         try:
             return "python", resolve_script_code(params)

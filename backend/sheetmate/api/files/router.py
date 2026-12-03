@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from sheetmate.api.deps import current_user
-from sheetmate.db.session import get_db
+from sheetmate.db.session import get_db, session_scope
 from sheetmate.db.models import FileRecord, User
 from sheetmate.services.customers import service as customer_service
 from sheetmate.services.files import service as file_service
@@ -33,6 +33,11 @@ router = APIRouter(prefix="/api/files", tags=["files"])
 
 class PrivacyStatusBody(BaseModel):
     ids: list[str]
+
+
+class DownloadZipBody(BaseModel):
+    file_ids: list[str]
+    filename: str | None = None
 
 
 class RenameFileBody(BaseModel):
@@ -71,6 +76,31 @@ def privacy_status(body: PrivacyStatusBody, user: User = Depends(current_user)) 
     return {"ok": True, "status": privacy_service.file_statuses(user, body.ids[:200])}
 
 
+@router.post("/download-zip")
+async def download_zip(body: DownloadZipBody, user: User = Depends(current_user)) -> FileResponse:
+    """批量打包下载多个结果文件（每个文件自动按脱敏规则还原真实内容）。"""
+    ids = list(dict.fromkeys(fid.strip() for fid in body.file_ids if isinstance(fid, str) and fid.strip()))
+    if not ids:
+        raise ServiceError("请至少选择一个文件")
+    if len(ids) > 1000:
+        raise ServiceError("单次打包下载最多支持 1000 个文件")
+    entries: list[tuple[str, str, Path]] = []
+    with session_scope() as db:
+        for fid in ids:
+            record = file_service.get_file(db, fid)
+            _check(db, user, record)
+            entries.append((record.id, record.filename, Path(record.stored_path)))
+    privacy_service.start()
+    raw_name = (body.filename or "").strip() or f"批量结果_{len(entries)}个文件.zip"
+    safe_name = file_service.safe_filename(raw_name)
+    if not safe_name.lower().endswith(".zip"):
+        safe_name = f"{safe_name[:116]}.zip"
+    archive_path = await asyncio.to_thread(file_service.build_download_zip, entries)
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(safe_name)}", "Cache-Control": "no-store"}
+    return FileResponse(archive_path, headers=headers, media_type="application/zip",
+                        background=BackgroundTask(archive_path.unlink, missing_ok=True))
+
+
 def _check(db: Session, user: User, record: FileRecord) -> None:
     if not file_service.can_access_file(db, user, record):
         raise Forbidden("你没有权限访问这个文件")
@@ -99,9 +129,10 @@ def rename_file(file_id: str, body: RenameFileBody, background: BackgroundTasks,
 @router.get("/{file_id}/privacy-preview")
 async def privacy_preview(file_id: str, sheet: str | None = None, offset: int = Query(0, ge=0),
                           limit: int = Query(50, ge=1, le=200), conversation_id: str | None = None,
-                          db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
+                          user: User = Depends(current_user)) -> dict[str, Any]:
     """脱敏副本的在线查看：AI 实际看到的样子（被保护的列显示为令牌）。"""
-    _check(db, user, file_service.get_file(db, file_id))
+    with session_scope() as db:
+        _check(db, user, file_service.get_file(db, file_id))
     preview = await masked_copy.masked_preview(user, file_id, sheet=sheet, offset=offset, limit=limit,
                                                conversation_id=conversation_id)
     return {"ok": True, "preview": preview}
@@ -120,27 +151,30 @@ class PrivacyColumnsBody(BaseModel):
 
 
 @router.get("/{file_id}/privacy-columns")
-async def privacy_columns(file_id: str, conversation_id: str | None = None, db: Session = Depends(get_db),
+async def privacy_columns(file_id: str, conversation_id: str | None = None,
                           user: User = Depends(current_user)) -> dict[str, Any]:
     """脱敏维护页：每一列现在是否脱敏、为什么（规则 + 脱敏模型分析列头和内容的结果，加上用户手动改的）。"""
-    _check(db, user, file_service.get_file(db, file_id))
+    with session_scope() as db:
+        _check(db, user, file_service.get_file(db, file_id))
     return {"ok": True, "columns": await privacy_columns_service.list_columns(user, file_id, conversation_id)}
 
 
 @router.put("/{file_id}/privacy-columns")
-async def save_privacy_columns(file_id: str, body: PrivacyColumnsBody, db: Session = Depends(get_db),
+async def save_privacy_columns(file_id: str, body: PrivacyColumnsBody,
                                user: User = Depends(current_user)) -> dict[str, Any]:
     """手动改某些列的脱敏（脱敏 / 不脱敏 / 恢复自动）；下一轮对话开始时这个文件在对话里的表会按新的选择重新生成。"""
-    _check(db, user, file_service.get_file(db, file_id))
+    with session_scope() as db:
+        _check(db, user, file_service.get_file(db, file_id))
     return {"ok": True, "columns": await privacy_columns_service.save_columns(
         user, file_id, [change.model_dump() for change in body.changes], body.conversation_id)}
 
 
 @router.get("/{file_id}/privacy-copy")
-async def privacy_copy(file_id: str, conversation_id: str | None = None, db: Session = Depends(get_db),
+async def privacy_copy(file_id: str, conversation_id: str | None = None,
                        user: User = Depends(current_user)) -> Response:
     """下载脱敏副本（xlsx）：和在线查看是同一份内容，每次下载都会写进脱敏日志。"""
-    _check(db, user, file_service.get_file(db, file_id))
+    with session_scope() as db:
+        _check(db, user, file_service.get_file(db, file_id))
     filename, content = await masked_copy.masked_xlsx(user, file_id, conversation_id=conversation_id)
     return Response(content, media_type=masked_copy.XLSX,
                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}", "Cache-Control": "no-store"})
@@ -149,9 +183,10 @@ async def privacy_copy(file_id: str, conversation_id: str | None = None, db: Ses
 @router.get("/{file_id}/preview")
 async def file_preview(file_id: str, sheet: str | None = None, offset: int = Query(0, ge=0),
                        limit: int = Query(50, ge=1, le=500), raw: bool = False,
-                       db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
-    record = file_service.get_file(db, file_id)
-    _check(db, user, record)
+                       user: User = Depends(current_user)) -> dict[str, Any]:
+    with session_scope() as db:
+        record = file_service.get_file(db, file_id)
+        _check(db, user, record)
     path, mode = await privacy_columns_service.viewable_path(user, record)    # 查看到的一律是令牌，不换回真实值（只有下载才还原）
     preview = await asyncio.to_thread(inspection.preview_file, record, sheet=sheet, offset=offset, limit=limit, raw=raw, path=path)
     return JSONResponse({"ok": True, "preview": jsonable_encoder(preview)},
@@ -159,43 +194,50 @@ async def file_preview(file_id: str, sheet: str | None = None, offset: int = Que
 
 
 @router.get("/{file_id}/content")
-async def content(file_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> FileResponse:
+async def content(file_id: str, user: User = Depends(current_user)) -> FileResponse:
     """在线查看用的文件内容（预览页的表格查看器读这个）：和存下来的一致，脱敏的列里是令牌，不还原。下载走 /download。"""
-    record = file_service.get_file(db, file_id)
-    _check(db, user, record)
+    with session_scope() as db:
+        record = file_service.get_file(db, file_id)
+        _check(db, user, record)
+        media_type = file_service.file_media_type(record)
     source, mode = await privacy_columns_service.viewable_path(user, record)
     filename = record.filename
     if mode == "copy" and source.suffix.lower() != Path(filename).suffix.lower():
         filename = f"{Path(filename).stem}{source.suffix}"                     # .xls 的令牌版是 .xlsx
     headers = {"Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}", "Cache-Control": "no-store"}
-    return FileResponse(source, headers=headers, media_type=file_service.file_media_type(record))
+    return FileResponse(source, headers=headers, media_type=media_type)
 
 
 @router.get("/{file_id}/download")
-async def download(file_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> FileResponse:
+async def download(file_id: str, user: User = Depends(current_user)) -> FileResponse:
     """下载一律是真实内容：存下来的文件（上传时脱敏的、系统生成的结果）里的令牌在这里统一还原。
     xls 这类没法原地改的文件，原文件本来就是真实内容。"""
-    record = file_service.get_file(db, file_id)
-    _check(db, user, record)
+    with session_scope() as db:
+        record = file_service.get_file(db, file_id)
+        _check(db, user, record)
+        media_type = file_service.file_media_type(record)
     privacy_service.start()                                                    # 还原要用到本机的令牌库
     # 脱敏状态随时会变（开关、手动选择）：浏览器不能缓存，每次都取最新的
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(record.filename)}", "Cache-Control": "no-store"}
     path, temporary = await asyncio.to_thread(restored_download, Path(record.stored_path), record.id)
-    return FileResponse(path, headers=headers, media_type=file_service.file_media_type(record),
+    return FileResponse(path, headers=headers, media_type=media_type,
                         background=BackgroundTask(path.unlink, missing_ok=True) if temporary else None)
 
 
 @router.get("/{file_id}/image")
-def image_preview(file_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> FileResponse:
-    record = file_service.get_file(db, file_id)
-    _check(db, user, record)
-    media_type = inspection.image_media_type(record)
+def image_preview(file_id: str, user: User = Depends(current_user)) -> FileResponse:
+    with session_scope() as db:
+        record = file_service.get_file(db, file_id)
+        _check(db, user, record)
+        media_type = inspection.image_media_type(record)
+        filename = record.filename
+        stored_path = record.stored_path
     headers = {
-        "Content-Disposition": f"inline; filename*=UTF-8''{quote(record.filename)}",
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
     }
-    return FileResponse(record.stored_path, headers=headers, media_type=media_type)
+    return FileResponse(stored_path, headers=headers, media_type=media_type)
 
 
 @router.delete("/{file_id}")

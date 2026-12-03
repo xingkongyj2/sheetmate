@@ -311,6 +311,9 @@ def parse_steps(result: dict[str, Any], library: FormulaLibrary) -> list[RecipeS
             formula = "python_script"
         elif tool_kind == "sql":
             formula = "custom_sql"
+        elif tool_kind == "logic" or formula == "logic_description":
+            formula = "logic_description"
+            tool_kind = "logic"
         params = raw.get("params") if isinstance(raw.get("params"), dict) else {}
         params = _fix_params(params, formula, library)
         output = str(raw.get("output") or params.pop("result_name", None) or f"步骤{i}结果").strip()
@@ -323,13 +326,19 @@ def parse_steps(result: dict[str, Any], library: FormulaLibrary) -> list[RecipeS
             confidence = float(raw.get("confidence", 0.8))
         except (TypeError, ValueError):
             confidence = 0.8
+        step_kind = (
+            "logic" if formula == "logic_description" else
+            "python" if formula == "python_script" else
+            "sql" if formula == "custom_sql" else
+            "formula"
+        )
         steps.append(
             RecipeStep(
                 id=i,
                 name=str(raw.get("name") or f"第 {i} 步"),
                 action=str(raw.get("action") or "custom"),
                 formula=formula,
-                kind="python" if formula == "python_script" else "sql" if formula == "custom_sql" else "formula",
+                kind=step_kind,
                 formula_kind=kind,
                 params=params,
                 output=output,
@@ -386,18 +395,18 @@ def _dynamic_schema_outputs(steps: list[RecipeStep], library: FormulaLibrary) ->
 
 
 def _python_delivered_input_tables(steps: list[RecipeStep]) -> set[str]:
-    """返回已被终端纯文件交付 Python 步骤消费的中间表名，避免 output_spec 把同一份数据再重复导出一次。"""
+    """返回已被终端纯文件交付 Python/逻辑描述 步骤消费的中间表名，避免 output_spec 把同一份数据再重复导出一次。"""
     consumed_refs = {ref for step in steps if step.enabled for ref in step_file_refs(step)}
     delivered_inputs: set[str] = set()
     for step in steps:
-        if not step.enabled or step.kind != "python":
+        if not step.enabled or step.kind not in {"python", "logic"}:
             continue
         if step_output_tables(step):
             continue
         if any(ref.startswith(f"{step.output}/") for ref in consumed_refs):
             continue
-        has_delivery = bool(step.params.get("output_files"))
-        if not has_delivery:
+        has_delivery = bool(step.params.get("output_files") or step.params.get("output_file_rules")) or step.kind == "logic"
+        if not has_delivery and step.kind == "python":
             try:
                 code = resolve_script_code(step.params)
             except (OSError, ValueError):
@@ -468,7 +477,7 @@ def build_inputs(ctx: LearnContext, steps: list[RecipeStep], key_columns: dict[s
             continue
         same_source = old is not None and old.kind == "table" and old.source_file == meta.filename
         required = [c for c in columns if c in used.get(alias, set())]
-        if not required:  # SheetAgent 的兜底：前 10 个没有空值的列
+        if not required and not (steps and all(s.kind == "logic" for s in steps)):  # SheetAgent 的兜底：前 10 个没有空值的列
             required = [c for c in columns if df[c].notna().all()][:10]
         keys = [c for c in key_columns.get(alias, []) if c in columns]
         rows = len(df)
@@ -531,8 +540,12 @@ def output_delivery_identities(recipe: Recipe) -> list[tuple[str, str]]:
     identities = [("sheet", output.name) for output in recipe.output_spec]
     # The automatically named workbook remains one delivery when the recipe is
     # renamed. Repeated script filenames still represent distinct final files.
-    identities.extend(("file", output["name"]) if output.get("ref") else ("workbook", "")
-                      for output in recipe.flow().get("output_files", []))
+    identities.extend(
+        ("rule", output.get("rule_id") or output["name"]) if output.get("mode") == "dynamic"
+        else ("file", output["name"]) if output.get("ref")
+        else ("workbook", "")
+        for output in recipe.flow().get("output_files", [])
+    )
     return identities
 
 
@@ -598,6 +611,9 @@ def _referenced_columns(steps: list[RecipeStep], ctx: LearnContext) -> dict[str,
         sources = set().union(*(lineage.get(r, set()) for r in refs)) if refs else set()
         for output in step_output_tables(step):
             lineage[output] = sources
+        if step.kind == "logic":
+            # 逻辑描述步骤在运行时按当次真实列名灵活生成逻辑，不锁死必需列。
+            continue
         if step.kind == "python":
             # 代码可能动态访问列，不能只取前十列或靠字符串猜测；保守保留声明输入的列契约。
             for alias in sources:

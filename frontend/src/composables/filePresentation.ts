@@ -8,6 +8,13 @@ export interface FilePresentationContext {
   files?: FileInfo[]
 }
 
+export function isArchiveFile(file: { filename?: string; name?: string; archive?: boolean; media_type?: string } | null | undefined): boolean {
+  if (!file) return false
+  if (file.archive === true || file.media_type === 'application/zip') return true
+  const name = file.filename || file.name || ''
+  return /\.zip$/i.test(name)
+}
+
 export function fileKindLabel(kind: unknown): string {
   switch (kind) {
     case 'input': return '输入文件'
@@ -61,7 +68,7 @@ function fileFromTable(table: TableArtifact, context: FilePresentationContext): 
   const fileId = table.file_id || context.tables?.find((candidate) => candidate.name === table.name)?.file_id
   if (!fileId) return undefined
   const file = context.files?.find((candidate) => candidate.file_id === fileId)
-  if (file) return { file_id: file.file_id, filename: file.filename, kind: file.kind, kind_label: file.kind_label, download_url: file.download_url, sheets: file.sheets, run_id: file.run_id ?? undefined,
+  if (file) return { file_id: file.file_id, filename: file.filename, kind: file.kind, kind_label: file.kind_label, download_url: file.download_url, media_type: file.media_type, archive: file.archive, entry_count: file.entry_count, sheets: file.sheets, run_id: file.run_id ?? undefined,
     delivery_status: file.delivery_status, intermediate: file.intermediate }
   if (!table.filename) return undefined
   return { file_id: fileId, filename: table.filename, download_url: `/api/files/${encodeURIComponent(fileId)}/download` }

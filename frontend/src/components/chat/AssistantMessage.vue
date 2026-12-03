@@ -2,7 +2,7 @@
 /**
  * 助手消息：阶段回复与折叠的处理记录按发生顺序穿插，最后展示回答和交付结果。
  */
-import { ArrowRight, ArrowUp, Check, CircleAlert, CircleHelp, Code, Copy, Download, Eye, Sheet, LoaderCircle, Table2 } from '@lucide/vue'
+import { ArrowRight, ArrowUp, Check, ChevronDown, ChevronUp, CircleAlert, CircleHelp, Code, Copy, Download, Eye, FileArchive, Sheet, LoaderCircle, Search, Table2 } from '@lucide/vue'
 import { computed, onBeforeUnmount, ref } from 'vue'
 
 import { fileApi } from '@/api'
@@ -15,7 +15,7 @@ import RecipeProgressCard from '@/components/recipe/RecipeProgressCard.vue'
 import { assistantDisplayBlocks, groupAssistantBlocks, type AssistantDisplayGroup, type AssistantStage } from '@/composables/assistantTimeline'
 import { processGroupCategories, processGroupHeader } from '@/composables/assistantProcessPresentation'
 import type { UiMessage } from '@/composables/chatModel'
-import { fileKindLabel, standaloneFiles } from '@/composables/filePresentation'
+import { fileKindLabel, isArchiveFile, standaloneFiles } from '@/composables/filePresentation'
 import { executionNotice } from '@/composables/executionStatus'
 import { missingLLMKeyPresentation } from '@/composables/llmErrorPresentation'
 import { copyMarkdown } from '@/composables/markdown'
@@ -163,7 +163,32 @@ const mood = computed(() => {
 })
 
 // 回复表格统一由正文 Markdown 展示，计算数据可在执行明细中查看。
+const COLLAPSED_FILE_LIMIT = 5
 const fileCards = computed(() => standaloneFiles(props.message, fileContext.value))
+const filesExpanded = ref(false)
+const fileFilter = ref('')
+const downloadingZip = ref(false)
+const isCollapsibleFileList = computed(() => fileCards.value.length > COLLAPSED_FILE_LIMIT + 1)
+const filteredFileCards = computed(() => {
+  const query = fileFilter.value.trim().toLowerCase()
+  if (!query) return fileCards.value
+  return fileCards.value.filter((file) => file.filename.toLowerCase().includes(query))
+})
+const visibleFileCards = computed(() => {
+  if (!isCollapsibleFileList.value || filesExpanded.value || fileFilter.value.trim()) return filteredFileCards.value
+  return filteredFileCards.value.slice(0, COLLAPSED_FILE_LIMIT)
+})
+async function downloadAllFiles() {
+  if (downloadingZip.value || fileCards.value.length < 2) return
+  downloadingZip.value = true
+  try {
+    await fileApi.downloadZip(fileCards.value.map((file) => file.file_id))
+  } catch (error) {
+    toast.error(errorText(error))
+  } finally {
+    downloadingZip.value = false
+  }
+}
 const questions = computed(() => props.message.artifacts.flatMap((a) => (a.kind === 'clarify' ? [a] : [])))
 const answerDrafts = ref<Record<string, string>>({})
 const answersLocked = computed(() => typing.value || props.answersDisabled || props.answersClosed)
@@ -237,15 +262,54 @@ onBeforeUnmount(() => {
         <RecipeViewCard v-for="artifact in recipeViews" :key="artifact.key" :view="artifact.view" :files="files" :customer-id="customerId" :conversation-id="conversationId" @refresh="emit('refresh')" />
         <RecipeProgressCard v-for="attempt in deliveries" :key="attempt.key" :progress="attempt.progress" :files="files" :customer-id="customerId" :conversation-id="conversationId" @preview-file="(file) => emit('previewFile', file)" @refresh="emit('refresh')" />
 
-        <div v-for="file in fileCards" :key="`file-${file.file_id}`" class="card-soft min-w-0 space-y-2.5 px-3.5 py-3" data-testid="file-delivery">
+        <div v-if="fileCards.length >= 2" class="card-soft flex flex-wrap items-center gap-2.5 px-3.5 py-2.5" data-testid="file-delivery-batch">
+          <div class="flex min-w-0 flex-1 items-center gap-2 text-[13.5px] font-medium text-ink">
+            <FileArchive class="size-4 shrink-0 text-[#4a4743]" aria-hidden="true" />
+            <span>共 {{ fileCards.length }} 个交付文件</span>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              v-if="isCollapsibleFileList"
+              type="button"
+              class="btn-line h-7 gap-1 rounded-lg px-2.5 py-0 text-xs"
+              @click="filesExpanded = !filesExpanded"
+            >
+              <ChevronUp v-if="filesExpanded" class="size-3.5" /><ChevronDown v-else class="size-3.5" />
+              {{ filesExpanded ? '收起列表' : `展开全部 (${fileCards.length})` }}
+            </button>
+            <button
+              type="button"
+              class="btn-ink h-7 gap-1 rounded-lg px-2.5 py-0 text-xs"
+              :disabled="downloadingZip"
+              @click="downloadAllFiles"
+            >
+              <LoaderCircle v-if="downloadingZip" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />
+              {{ downloadingZip ? '打包中…' : '打包下载全部 (.zip)' }}
+            </button>
+          </div>
+          <div v-if="filesExpanded && fileCards.length > 15" class="relative mt-0.5 w-full">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint" aria-hidden="true" />
+            <input
+              v-model="fileFilter"
+              type="text"
+              class="input input-sm w-full rounded-lg pl-8 text-xs"
+              placeholder="按文件名筛选…"
+              aria-label="筛选交付文件"
+            />
+          </div>
+        </div>
+
+        <div v-for="file in visibleFileCards" :key="`file-${file.file_id}`" class="card-soft min-w-0 space-y-2.5 px-3.5 py-3" data-testid="file-delivery">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
             <div class="flex min-w-0 flex-1 basis-48 items-center gap-2">
-              <Sheet class="size-[18px] shrink-0 text-[#4a4743]" aria-hidden="true" />
+              <FileArchive v-if="isArchiveFile(file)" class="size-[18px] shrink-0 text-[#4a4743]" aria-hidden="true" />
+              <Sheet v-else class="size-[18px] shrink-0 text-[#4a4743]" aria-hidden="true" />
               <div class="min-w-0 truncate text-[15px] font-semibold leading-6" :title="file.filename">{{ file.filename }}</div>
-              <span v-if="file.kind !== 'output' && fileKindLabel(file.kind)" class="tag shrink-0 whitespace-nowrap">{{ fileKindLabel(file.kind) }}</span>
+              <span v-if="isArchiveFile(file) && file.entry_count != null" class="tag shrink-0 whitespace-nowrap">含 {{ file.entry_count }} 个文件</span>
+              <span v-else-if="file.kind !== 'output' && fileKindLabel(file.kind)" class="tag shrink-0 whitespace-nowrap">{{ fileKindLabel(file.kind) }}</span>
             </div>
             <div class="ml-auto flex shrink-0 items-center gap-1.5">
-              <button type="button" class="btn-line h-7 gap-1 rounded-lg px-2.5 py-0 text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :disabled="!!openingFile" :aria-label="`查看 ${file.filename}`" @click="previewFile(file.file_id)"><LoaderCircle v-if="openingFile === file.file_id" class="size-3.5 animate-spin" /><Eye v-else class="size-3.5" />查看</button>
+              <button v-if="!isArchiveFile(file)" type="button" class="btn-line h-7 gap-1 rounded-lg px-2.5 py-0 text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :disabled="!!openingFile" :aria-label="`查看 ${file.filename}`" @click="previewFile(file.file_id)"><LoaderCircle v-if="openingFile === file.file_id" class="size-3.5 animate-spin" /><Eye v-else class="size-3.5" />查看</button>
               <a :href="file.download_url" class="btn-ink h-7 gap-1 rounded-lg px-2.5 py-0 text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40" :aria-label="`下载 ${file.filename}`"><Download class="size-3.5" />下载</a>
             </div>
           </div>
@@ -256,6 +320,14 @@ onBeforeUnmount(() => {
             </li>
           </ul>
         </div>
+        <button
+          v-if="isCollapsibleFileList && !filesExpanded && !fileFilter.trim()"
+          type="button"
+          class="btn-line w-full justify-center gap-1.5 py-2 text-xs text-mute hover:text-ink"
+          @click="filesExpanded = true"
+        >
+          <ChevronDown class="size-3.5" />展开其余 {{ fileCards.length - COLLAPSED_FILE_LIMIT }} 个文件
+        </button>
       </template>
       <template v-if="!typing">
         <section

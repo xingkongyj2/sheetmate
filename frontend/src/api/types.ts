@@ -38,6 +38,8 @@ export interface FileInfo {
   download_url: string
   media_type?: string
   preview_url?: string | null
+  archive?: boolean
+  entry_count?: number
   intermediate?: boolean
   delivery_status?: 'candidate' | 'final' | 'intermediate' | 'superseded'
   superseded_by_file_ids?: string[]
@@ -45,8 +47,21 @@ export interface FileInfo {
   step_name?: string | null
 }
 
-export type RecipeToolKind = 'formula' | 'sql' | 'python'
+export type RecipeToolKind = 'formula' | 'sql' | 'python' | 'logic'
 export type RecipeInputKind = 'table' | 'file'
+
+export interface OutputFileRule {
+  mode: 'fixed' | 'dynamic'
+  name?: string
+  ref?: string
+  pattern?: string
+  extensions?: string[]
+  min_count?: number
+  max_count?: number | null
+  description?: string
+  sample_names?: string[]
+  sample_count?: number | null
+}
 
 export interface ScriptReference {
   script_id: string
@@ -84,6 +99,29 @@ export interface FlowStep {
   script_id?: string
   script_title?: string
   script_filename?: string
+  instruction?: string
+  output_file_rules?: OutputFileRule[]
+}
+
+export interface FlowOutputFile {
+  name: string
+  ref: string
+  source: string
+  sources: string[]
+  file_id?: string
+  download_url?: string
+  mode?: 'fixed' | 'dynamic'
+  rule_id?: string
+  pattern?: string
+  extensions?: string[]
+  min_count?: number
+  max_count?: number | null
+  description?: string
+  sample_names?: string[]
+  sample_count?: number | null
+  step_id?: number
+  batch_count?: number
+  batch_file_ids?: string[]
 }
 
 export interface RecipeFlowData {
@@ -91,7 +129,7 @@ export interface RecipeFlowData {
   input_files?: { name: string; aliases: string[]; file_pattern: string; file_id?: string }[]
   steps: FlowStep[]
   outputs: { name: string; source: string }[]
-  output_files?: { name: string; ref: string; source: string; sources: string[]; file_id?: string; download_url?: string }[]
+  output_files?: FlowOutputFile[]
 }
 
 /** 流程的一个保存版本（新的在前）；latest 是最新版本，也就是当前使用的版本。 */
@@ -131,7 +169,7 @@ export interface RecipeEditRequest {
     source?: string
     sources?: string[]
     step_id?: number
-    focus?: 'sql' | 'python' | 'formula' | 'name' // 只改这一步的 SQL / 脚本 / 公式，或只改这个输入/输出文件的名字
+    focus?: 'sql' | 'python' | 'formula' | 'logic' | 'name' // 只改这一步的 SQL / 脚本 / 公式 / 逻辑描述，或只改这个输入/输出文件的名字
   }
   operation: 'modify' | 'add' | 'remove' | 'replace'
 }
@@ -505,6 +543,10 @@ export interface StepReport {
   result?: Record<string, unknown>
   output_files?: RecipeArtifact[]
   error?: string
+  instruction?: string
+  generated_kind?: RecipeToolKind
+  generated_formula?: string
+  generated_explanation?: string
 }
 
 export interface VerifyReport {

@@ -9,7 +9,7 @@
 import { Check, ChevronDown, ChevronRight, CircleX, Download, Eye, Files, FileSpreadsheet, Sheet, LoaderCircle, Play, RotateCcw, Square, TriangleAlert, Upload, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 
-import { conversationApi, customerApi, recipeApi } from '@/api'
+import { conversationApi, customerApi, fileApi, recipeApi } from '@/api'
 import { errorText } from '@/api/http'
 import type { CustomerWorkflow, FileInfo } from '@/api/types'
 import RecipeIcon from '@/components/brand/RecipeIcon.vue'
@@ -253,6 +253,19 @@ const viewIndex = computed(() => viewing.value ?? activeIndex.value)
 const viewItem = computed<RunItem | null>(() => items.value[viewIndex.value] ?? null)
 const progress = computed(() => viewItem.value?.progress ?? newProgress('replay'))
 const outputFiles = computed(() => viewItem.value?.files ?? [])
+const zippingOutputs = ref(false)
+async function downloadAllOutputsZip() {
+  if (zippingOutputs.value || outputFiles.value.length <= 1) return
+  zippingOutputs.value = true
+  try {
+    const base = (props.recipe.name || '输出结果').replace(/[\\/:*?"<>|]+/g, '_')
+    await fileApi.downloadZip(outputFiles.value.map((f) => f.file_id), `${base}_全部${outputFiles.value.length}个文件.zip`)
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    zippingOutputs.value = false
+  }
+}
 /** 批量执行时标识当前展开的是第几次、哪个文件 */
 const batchInfo = computed(() => (items.value.length > 1 && viewItem.value
   ? { index: viewIndex.value + 1, total: items.value.length, filename: viewItem.value.title } : undefined))
@@ -522,8 +535,14 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
           </button>
         </div>
 
-        <!-- 快捷结果文件：置顶直接查看与下载 -->
-        <ul v-if="outputFiles.length" class="quick-results">
+        <!-- 快捷结果文件：置顶直接查看与下载（超过 5 个时置顶一键打包下载） -->
+        <div v-if="outputFiles.length > 1" class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-line bg-white/90 px-3 py-2 text-xs">
+          <span class="font-medium text-ink">共生成 {{ outputFiles.length }} 个结果文件</span>
+          <button type="button" class="btn-ink h-7 gap-1.5 px-3 py-0 text-xs" :disabled="zippingOutputs" @click="downloadAllOutputsZip">
+            <LoaderCircle v-if="zippingOutputs" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载全部 (.zip)
+          </button>
+        </div>
+        <ul v-if="outputFiles.length && outputFiles.length <= 5" class="quick-results">
           <li v-for="file in outputFiles" :key="file.file_id" class="flex items-center gap-3">
             <span class="output-icon is-sm" aria-hidden="true">
               <FileSpreadsheet class="size-4" />
@@ -685,8 +704,13 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
 
       <!-- 2.5 输出文件 -->
       <section v-if="single || (viewItem && viewItem.state !== 'wait')">
-        <h4 class="sec-title">输出文件<small v-if="outputFiles.length">{{ outputFiles.length }}</small></h4>
-        <ul v-if="outputFiles.length" class="card is-compact">
+        <div class="mb-2 flex items-center justify-between gap-2">
+          <h4 class="sec-title !mb-0">输出文件<small v-if="outputFiles.length">{{ outputFiles.length }}</small></h4>
+          <button v-if="outputFiles.length > 1" type="button" class="btn-text h-7 px-2 py-0 text-xs" :disabled="zippingOutputs" @click="downloadAllOutputsZip">
+            <LoaderCircle v-if="zippingOutputs" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载 (.zip)
+          </button>
+        </div>
+        <ul v-if="outputFiles.length" class="card is-compact max-h-64 overflow-y-auto">
           <li v-for="file in outputFiles" :key="file.file_id" class="flex items-center gap-2.5">
             <span class="output-icon is-xs" aria-hidden="true">
               <FileSpreadsheet class="size-3.5" />

@@ -19,13 +19,13 @@ def _downstream_step_ids(recipe: Recipe, selected: list[int], library: FormulaLi
     affected = set(selected)
     while True:
         tables = {table for step in recipe.steps if step.id in affected for table in step_output_tables(step)}
-        namespaces = {step.output for step in recipe.steps if step.id in affected and step.kind == "python"}
+        namespaces = {step.output for step in recipe.steps if step.id in affected and step.kind in {"python", "logic"}}
         downstream = set()
         for step in recipe.steps:
             if step.id in affected:
                 continue
             files = step_file_refs(step)
-            file_tables = step.params.get("file_tables", {}) if step.kind == "python" else {}
+            file_tables = step.params.get("file_tables", {}) if step.kind in {"python", "logic"} else {}
             if isinstance(file_tables, dict):
                 files += [spec["ref"] for spec in file_tables.values()
                           if isinstance(spec, dict) and isinstance(spec.get("ref"), str)]
@@ -122,7 +122,7 @@ def revision_request(recipe: Recipe, args: dict[str, Any], edit: dict[str, Any] 
         request["protected_output_names"] = [output.name for output in recipe.output_spec
                                               if output.name not in selected_outputs]
         request["protected_output_files"] = [item["name"] for item in recipe.flow()["output_files"]
-                                             if item.get("ref") and (operation == "add" or item != selected_file)]
+                                             if item.get("ref") and item.get("mode") != "dynamic" and (operation == "add" or item != selected_file)]
         if "output_sheets" in request:
             if not isinstance(request["output_sheets"], list) or any(not isinstance(output, dict) for output in request["output_sheets"]):
                 raise ValueError("output_sheets 必须提供完整的输出工作表声明列表。")

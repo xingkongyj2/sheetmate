@@ -16,6 +16,7 @@ from uuid import uuid4
 from sqlalchemy import select
 
 from sheetmate.agent.llm.client import LLMError, get_llm
+from sheetmate.agent.tools.workflows.logic_executor import LLMLogicStepExecutor
 from sheetmate.agent.tools.workflows.repair import LLMStepRepairer
 from sheetmate.core.config.settings import settings
 from sheetmate.db.session import session_scope
@@ -135,29 +136,51 @@ def start_replay(user: User, recipe_id: str, *, file_ids: list[str], inputs: dic
         label = Path(file_service.safe_filename(label)).stem[:60] if label and label.strip() else ""
         out_path = run_service.output_path(run, file_service.safe_filename(f"{recipe.name}_结果.xlsx"))
         run_id = run.id
+        run_customer_id = run.customer_id
+        run_conversation_id = run.conversation_id
         history = run_service.history_metrics(db, recipe.id)
+        has_logic = any(step.kind == "logic" for step in recipe.ordered_steps())
+        memory_text = ""
+        if has_logic:
+            try:
+                memory_text = memory_service.memory_text(
+                    db, user_id=user.id, customer_id=recipe.customer_id, conversation_id=None,
+                    query=recipe.description or recipe.name, recipe_id=recipe.id,
+                )
+            except Exception:
+                memory_text = ""
 
     async def work(job: Job) -> None:
-        # 执行时自动修复会把输入表格的样例行发给模型：先给这次用到的文件脱敏。
-        # 脱敏没通过就关掉自动修复，流程本身仍在本机照常执行（它不需要模型）。
-        if allow_repair:
+        # 逻辑描述步骤和自动修复都会把输入表格的样例行发给模型：先给这次用到的文件脱敏。
+        # 普通流程脱敏没通过时只关闭自动修复、仍在本机执行；含逻辑描述步骤必须先脱敏再调模型。
+        if has_logic or allow_repair:
             try:
                 async with privacy_service.protecting(list(records), user_id=user.id):
-                    await _replay(job, repair=True)
+                    await _replay(job, repair=allow_repair, use_ai=True)
                 return
             except privacy_service.PrivacyPrepareError as exc:
+                if has_logic:
+                    await job.emit({"type": "error", "content": f"逻辑描述步骤需要先完成脱敏保护才能调用 AI：{exc}"})
+                    await job.emit({"type": "done", "run_id": run_id, "status": "failed"})
+                    return
                 await job.emit({"type": "activity", "text": f"自动修复已关闭：{exc}"})
-        await _replay(job, repair=False)
+        await _replay(job, repair=False, use_ai=False)
 
-    async def _replay(job: Job, *, repair: bool) -> None:
+    async def _replay(job: Job, *, repair: bool, use_ai: bool) -> None:
         repairer = None
-        if repair:
+        logic_executor = None
+        if use_ai:
             try:
-                repairer = LLMStepRepairer(get_llm())
+                llm = get_llm()
+                if repair:
+                    repairer = LLMStepRepairer(llm)
+                if has_logic:
+                    logic_executor = LLMLogicStepExecutor(llm)
             except LLMError:
                 repairer = None
+                logic_executor = None
         active_sources = sources
-        if repair:
+        if use_ai:
             from sheetmate.services.privacy.masked_files import masked_path
 
             async def _mask_source(src: InputSource) -> InputSource:
@@ -169,6 +192,7 @@ def start_replay(user: User, recipe_id: str, *, file_ids: list[str], inputs: dic
             active_sources = {alias: await _mask_source(src) for alias, src in sources.items()}
         with run_service.run_workspaces.hold(run_id) as ws:
             runner = RecipeRunner(recipe, library, ws, field_mapping=mapping, repairer=repairer,
+                                  logic_executor=logic_executor, memory_text=memory_text,
                                   field_mapping_authoritative=bool(recipe.customer_id),
                                   max_repair=settings.repair_max_attempts, run_id=run_id)
             async for event in runner.run(active_sources, output_path=out_path, history=history):
@@ -177,7 +201,9 @@ def start_replay(user: User, recipe_id: str, *, file_ids: list[str], inputs: dic
                 elif event.get("type") == "recipe_run_done":
                     event = {**event, "recipe_persisted": not runner.recipe_changed}
                 await job.emit(event)
-            await _finish(job, user.id, runner, runner.output_path or out_path, note="执行时自动修复", save_recipe=save_recipe, label=label)
+            await _finish(job, user.id, runner, runner.output_path or out_path, note="执行时自动修复",
+                          save_recipe=save_recipe, label=label,
+                          customer_id=run_customer_id, conversation_id=run_conversation_id)
 
     return jobs.start(f"run:{run_id}", work)
 
@@ -218,7 +244,19 @@ def start_rerun_from(user: User, run_id: str, step_id: int, params: dict[str, An
                                          request_text=f"从第 {step_id} 步重跑「{recipe.name}」")
         resumed.validation = {"resumed_from": {"run_id": run.id, "step_id": step_id}, "scope": file_service.RUN_SCOPE}
         resumed_run_id = resumed.id
+        resumed_customer_id = resumed.customer_id
+        resumed_conversation_id = resumed.conversation_id
         out_path = run_service.output_path(resumed, file_service.safe_filename(f"{recipe.name}_结果_重跑_{uuid4().hex[:8]}.xlsx"))
+        has_logic = any(step.kind == "logic" and step.id >= step_id for step in recipe.ordered_steps())
+        memory_text = ""
+        if has_logic:
+            try:
+                memory_text = memory_service.memory_text(
+                    db, user_id=user.id, customer_id=recipe.customer_id, conversation_id=run.conversation_id,
+                    query=recipe.description or recipe.name, recipe_id=recipe.id,
+                )
+            except Exception:
+                memory_text = ""
     edited = False
     if params:
         step = recipe.step(step_id)
@@ -232,11 +270,19 @@ def start_rerun_from(user: User, run_id: str, step_id: int, params: dict[str, An
             recipe_service._definition(recipe_service.record_to_recipe(saved)) == recipe_service._definition(recipe))
 
     async def work(job: Job) -> None:
+        logic_executor = None
+        if has_logic:
+            try:
+                logic_executor = LLMLogicStepExecutor(get_llm())
+            except LLMError:
+                logic_executor = None
         with run_service.run_workspaces.hold(run_id) as original_ws, run_service.run_workspaces.hold(resumed_run_id) as ws:
             for table in original_ws.list_tables():
                 metadata = {key: value for key, value in table.to_dict().items() if key not in {"name", "columns", "rows"}}
                 ws.put_dataframe(table.name, original_ws.df(table.name), **metadata)
-            runner = RecipeRunner(recipe, library, ws, field_mapping=mapping, repairer=None, run_id=resumed_run_id,
+            runner = RecipeRunner(recipe, library, ws, field_mapping=mapping, repairer=None,
+                                  logic_executor=logic_executor, memory_text=memory_text,
+                                  run_id=resumed_run_id,
                                   field_mapping_authoritative=bool(recipe.customer_id))
             runner.report["inputs"] = []
             runner.restore_sources(kept_inputs, lambda fid: _file_path(fid, user))
@@ -251,15 +297,42 @@ def start_rerun_from(user: User, run_id: str, step_id: int, params: dict[str, An
                 runner.recipe_changed = True
             runner.report["steps"] = kept_steps + runner.report["steps"]
             runner.report["inputs"] = kept_inputs
-            await _finish(job, user.id, runner, runner.output_path or out_path, note=f"手动调整第 {step_id} 步参数后重跑", save_recipe=save_recipe)
+            await _finish(job, user.id, runner, runner.output_path or out_path,
+                          note=f"手动调整第 {step_id} 步参数后重跑", save_recipe=save_recipe,
+                          customer_id=resumed_customer_id, conversation_id=resumed_conversation_id)
 
     return jobs.start(f"run:{resumed_run_id}", work)
 
 
 async def _finish(job: Job, user_id: int, runner: RecipeRunner, out_path: Path, note: str, *, save_recipe: bool = False,
-                  label: str = "") -> None:
+                  label: str = "", customer_id: str | None = None, conversation_id: str | None = None) -> None:
     """登记本次输出和执行快照；只有用户要求时才把变更存为重复流程。"""
     report = runner.report
+    prepared_script_files: list[dict[str, Any]] | None = None
+    out_profile: dict[str, Any] | None = None
+    out_sheets = None
+    reviewable = has_reviewable_output(report)
+    if reviewable:
+        script_files = [dict(item) for item in report.get("files", []) if item.get("path")]
+        artifact_paths = {str(Path(item["path"]).resolve()) for item in report.get("artifacts", []) if item.get("path")}
+        if script_files:
+            prepared_script_files = await asyncio.to_thread(
+                run_service.prepare_delivery_files,
+                report["run_id"],
+                script_files,
+                customer_id=customer_id,
+                conversation_id=conversation_id,
+            )
+        if out_path.is_file() and str(out_path.resolve()) not in artifact_paths:
+            def _prep_main() -> tuple[Any, dict[str, Any]]:
+                s = None
+                if out_path.suffix.lower() != ".zip":
+                    try:
+                        s = file_service.read_file_sheets(out_path)
+                    except Exception:
+                        s = None
+                return s, file_service.profile_file(out_path, sheets=s)
+            out_sheets, out_profile = await asyncio.to_thread(_prep_main)
     with session_scope() as db:
         run = run_service.get_run(db, report["run_id"])
         runner.recipe.metadata["last_run"] = {"run_id": run.id, "status": report.get("status")}
@@ -270,7 +343,7 @@ async def _finish(job: Job, user_id: int, runner: RecipeRunner, out_path: Path, 
             report["recipe_version"] = saved["version"]
         metrics = None
         file_infos: list[dict[str, Any]] = []
-        if has_reviewable_output(report):
+        if reviewable:
             script_files = [dict(item) for item in report.get("files", []) if item.get("path")]
             artifact_paths = {str(Path(item["path"]).resolve()) for item in report.get("artifacts", []) if item.get("path")}
             # 脚本交付只认 runner 完整执行后公布的 files，不能发布失败步骤留下的半成品。
@@ -279,9 +352,12 @@ async def _finish(job: Job, user_id: int, runner: RecipeRunner, out_path: Path, 
                 stem = f"{runner.recipe.name}_{label}" if label else runner.recipe.name
                 record = file_service.register_output(db, path=out_path, filename=f"{stem}{suffix}",
                                                       customer_id=run.customer_id, conversation_id=run.conversation_id,
-                                                      run_id=run.id, user_id=user_id)
+                                                      run_id=run.id, user_id=user_id,
+                                                      sheets=out_sheets, profile=out_profile)
                 file_infos.append(file_service.file_dict(record))
-            report["files"] = run_service.register_delivery_files(db, run, script_files, user_id=user_id)
+            report["files"] = run_service.register_delivery_files(
+                db, run, script_files, user_id=user_id, prepared=prepared_script_files,
+            )
             file_infos.extend(report["files"])
             report["files"] = file_infos
             metrics = run_service.metrics_of(runner.collect_outputs())

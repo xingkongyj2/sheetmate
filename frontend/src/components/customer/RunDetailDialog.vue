@@ -3,7 +3,7 @@
  * 一次运行的执行详情：顶部状态卡（含报错/异常提示）→ 输出文件（查看/下载）→ 处理节点（可点开单步详情或重跑）
  * → 输入文件。全部校验通过时不展示校验明细，仅在存在异常时突出提示。
  */
-import { Check, ChevronRight, CircleX, Download, Eye, FileSpreadsheet, LoaderCircle, Sheet, TriangleAlert, X } from '@lucide/vue'
+import { Check, ChevronDown, ChevronRight, ChevronUp, CircleX, Download, Eye, FileArchive, FileSpreadsheet, LoaderCircle, Sheet, TriangleAlert, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { fileApi, runApi } from '@/api'
@@ -18,6 +18,7 @@ import StepDetail from '@/components/recipe/StepDetail.vue'
 import { duration, type UiMessage } from '@/composables/chatModel'
 import { runDeliveryFiles } from '@/composables/deliveryFiles'
 import { readExecutionState } from '@/composables/executionStatus'
+import { isArchiveFile } from '@/composables/filePresentation'
 import { useFilePreview } from '@/composables/useFilePreview'
 import { useToast } from '@/composables/useToast'
 
@@ -93,6 +94,25 @@ const steps = computed(() => (run.value?.steps ?? []).filter((step) => step.step
   }
 }))
 const outputFiles = computed(() => runDeliveryFiles(run.value))
+const OUTPUT_COLLAPSE_LIMIT = 8
+const outputsExpanded = ref(false)
+const downloadingZip = ref(false)
+const visibleOutputFiles = computed(() =>
+  outputsExpanded.value || outputFiles.value.length <= OUTPUT_COLLAPSE_LIMIT
+    ? outputFiles.value
+    : outputFiles.value.slice(0, OUTPUT_COLLAPSE_LIMIT),
+)
+async function downloadAllOutputs() {
+  if (downloadingZip.value || outputFiles.value.length < 2) return
+  downloadingZip.value = true
+  try {
+    await fileApi.downloadZip(outputFiles.value.map((file) => file.id))
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    downloadingZip.value = false
+  }
+}
 
 type BannerTone = 'running' | 'success' | 'warning' | 'error'
 const banner = computed<{ tone: BannerTone; title: string; desc: string }>(() => {
@@ -193,14 +213,37 @@ async function rerun(step: StepReport, params: Record<string, unknown>) {
         </div>
 
         <!-- 快捷结果文件：置顶直接查看与下载 -->
+        <div v-if="outputFiles.length >= 2" class="mt-3 flex flex-wrap items-center gap-2">
+          <span class="text-xs font-medium text-mute">共 {{ outputFiles.length }} 个交付文件</span>
+          <button
+            v-if="outputFiles.length > OUTPUT_COLLAPSE_LIMIT"
+            type="button"
+            class="btn-line h-7 gap-1 px-2.5 py-0 text-xs"
+            @click="outputsExpanded = !outputsExpanded"
+          >
+            <ChevronUp v-if="outputsExpanded" class="size-3.5" /><ChevronDown v-else class="size-3.5" />
+            {{ outputsExpanded ? '收起' : `展开全部 (${outputFiles.length})` }}
+          </button>
+          <button
+            type="button"
+            class="btn-ink ml-auto h-7 gap-1.5 px-3 py-0 text-xs"
+            :disabled="downloadingZip"
+            @click="downloadAllOutputs"
+          >
+            <LoaderCircle v-if="downloadingZip" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />
+            {{ downloadingZip ? '打包中…' : '打包下载全部 (.zip)' }}
+          </button>
+        </div>
         <ul v-if="outputFiles.length" class="quick-results">
-          <li v-for="file in outputFiles" :key="file.id" class="flex items-center gap-3">
+          <li v-for="file in visibleOutputFiles" :key="file.id" class="flex items-center gap-3">
             <span class="output-icon is-sm" aria-hidden="true">
-              <FileSpreadsheet class="size-4" />
+              <FileArchive v-if="isArchiveFile(file)" class="size-4" />
+              <FileSpreadsheet v-else class="size-4" />
             </span>
-            <button type="button" class="file-name" :title="`查看 ${file.name}`" @click="openFilePreview(file.id)">{{ file.name }}</button>
+            <a v-if="isArchiveFile(file)" :href="fileApi.downloadUrl(file.id)" class="file-name" :title="`下载 ${file.name}`">{{ file.name }}</a>
+            <button v-else type="button" class="file-name" :title="`查看 ${file.name}`" @click="openFilePreview(file.id)">{{ file.name }}</button>
             <div class="flex shrink-0 items-center gap-2">
-              <button type="button" class="btn-line h-8 gap-1.5 px-3 py-0 text-xs" @click="openFilePreview(file.id)">
+              <button v-if="!isArchiveFile(file)" type="button" class="btn-line h-8 gap-1.5 px-3 py-0 text-xs" @click="openFilePreview(file.id)">
                 <Eye class="size-3.5" />查看
               </button>
               <a :href="fileApi.downloadUrl(file.id)" class="btn-ink h-8 gap-1.5 px-3.5 py-0 text-xs">

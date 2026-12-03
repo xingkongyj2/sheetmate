@@ -55,7 +55,12 @@ def python_script_tools():
                     inputs.append(f"运行时绑定文件「{alias}」；原文件名称在当前可访问范围中不可用。")
         if inputs:
             details.append(public_detail_section("处理对象", inputs))
-        outputs = [f"「{item['filename']}」" for item in report.get("files", [])]
+        report_files = report.get("files", [])
+        if len(report_files) <= 20:
+            outputs = [f"「{item['filename']}」" for item in report_files]
+        else:
+            outputs = [f"「{item['filename']}」" for item in report_files[:15]]
+            outputs.append(f"…等共 {len(report_files)} 个文件")
         outputs.extend(f"「{item['name']}」：{item['rows']} 行，字段：{'、'.join(item.get('columns', []))}" for item in report.get("tables", []))
         if outputs:
             details.append(public_detail_section("实际产出", outputs))
@@ -95,16 +100,24 @@ def python_script_tools():
             raise
         files = report.get("files", [])
         script = {key: report[key] for key in ("script_id", "script_title", "script_filename") if key in report}
+        compact_files = ([{"file_id": file["file_id"], "filename": file["filename"], "run_id": report["run_id"]} for file in files]
+                         if len(files) <= 30
+                         else [{"file_id": file["file_id"], "filename": file["filename"], "run_id": report["run_id"]}
+                               for file in [*files[:20], *files[-5:]]])
         payload = {
             "run_id": report["run_id"], **script, "status": report["status"], "error": report.get("error", ""),
             "stdout": report.get("stdout", ""), "stderr": report.get("stderr", ""),
             "checks": report.get("checks", []), "result": report.get("result", {}),
-            "files": [{"file_id": file["file_id"], "filename": file["filename"], "run_id": report["run_id"]} for file in files],
+            "file_count": len(files),
+            "files": compact_files,
+            **({"files_omitted": len(files) - len(compact_files)} if len(files) > len(compact_files) else {}),
             "tables": report.get("tables", []), "internal_tables": report.get("internal_tables", []), "warnings": report.get("warnings", []),
         }
         text = json.dumps(payload, ensure_ascii=False)
         if report.get("ok"):
             text += "\n脚本已执行；请继续核对用户目标。files/tables 是明确交付的结果；internal_tables 仅供后续工具计算，不向用户展示或解释。无交付文件时按需设置 deliver_files，测试文件不要列入。"
+            if report.get("bulk_output"):
+                text += f"本次批量交付了 {len(files)} 个文件，已全部登记供用户查看和一键打包下载，未自动载入工作区表；如需对单个文件继续分析，可按 file_id 调用 load_file。"
         else:
             text += "\n本次脚本未完成，未交付本次的部分文件或中间表。根据真实错误修正代码、输入或校验后重试，也可改用内置公式或 SQL。"
         yield ToolResult(text, ok=bool(report.get("ok")),
@@ -132,7 +145,9 @@ def python_script_tools():
              "常规筛选、计算、匹配、汇总用公式或 SQL，普通分析结果用 export_excel，声明式建表能完成时用 create_workbook；不能仅因脚本灵活或需要保留格式就默认调用。明确超出能力范围时无需先试错；混合任务只为必要部分写脚本。"
              "成功脚本的实际代码、输入绑定、输出与校验可在用户明确要求时用 save_as_recipe 保存为重复流程。脚本中 pd/np/openpyxl 已加载；tables 是传入 DataFrame 副本，files 是按别名传入的文件副本路径；"
              "脚本表达可复用的业务规则，根据输入动态取得月份、分类和数据边界；只有用户明确指定时才能固定业务值，不把探测到的样例数据写死为下一次处理规则。"
-             "OUTPUT_DIR 是运行目录，写入文件不会自动交付。deliver_files 默认[]，只有明确列入的最终文件才提供下载，例如 deliver_files=[OUTPUT_DIR / '武汉行程.xlsx']；probe.xlsx 等测试文件留在临时目录。交付文件按内容取有业务含义的名字，不要沿用空白模板的文件名。"
+             "OUTPUT_DIR 是运行目录，写入文件不会自动交付。deliver_files 默认[]，只有明确列入的最终文件才提供下载，支持 .xlsx/.xlsm/.csv/.zip，单次最多可交付数百个文件（默认上限 500 个），例如 deliver_files=[OUTPUT_DIR / '武汉行程.xlsx']；"
+             "单文件拆分成几十到上百个子文件时可直接在一个脚本内完成并一次性列入 deliver_files（界面会自动提供一键打包下载），也可按需打包为 .zip 交付；probe.xlsx 等测试文件留在临时目录。交付文件按内容取有业务含义的名字，不要沿用空白模板的文件名。"
+             "批量生成大量工作簿时，模板或原文件只读取一次并缓存为内存字节流（io.BytesIO）复用，避免重复读盘或在大模板上逐行 delete_rows；纯数据拆分优先用 openpyxl.Workbook(write_only=True)，校验在写入前做全量汇总勾稽并抽样回读，避免对上百个输出逐个重开全表解析。"
              "result_tables['结果名']=DataFrame 可回传内部数据继续用 SQL/公式；display_tables 默认[]，只把需要用户查看的最终结果表名列入，其他表不展示。"
              "result 可保存简短 JSON 摘要，check(condition,message) 记录校验，失败会阻止本次交付。"
              "使用 openpyxl.load_workbook(files['别名'], rich_text=True) 修改原格式副本并保留单元格内富文本，另存到 OUTPUT_DIR，不覆盖输入。"

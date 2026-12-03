@@ -19,7 +19,7 @@ import pandas as pd
 from sheetmate.engine.formulas import FormulaLibrary
 from sheetmate.engine.tables.workspace import Workspace
 from sheetmate.recipe.learning.differ import diff_tables, diff_view
-from sheetmate.recipe.execution.runner import InputSource, RecipeRunner, StepRepairer
+from sheetmate.recipe.execution.runner import InputSource, LogicStepExecutor, RecipeRunner, StepRepairer
 from sheetmate.recipe.learning.learner import LearnContext, RecipeLearner, revision_problems
 from sheetmate.recipe.definition.schema import Recipe, check_recipe, fill_default_tables
 from sheetmate.recipe.validation.rules import validate_run
@@ -102,8 +102,8 @@ class PipelineHost(Protocol):
 
 class RecipePipeline:
     def __init__(self, llm: Any, library: FormulaLibrary, host: PipelineHost, *,
-                 repairer: StepRepairer | None = None, learner: RecipeLearner | None = None,
-                 max_rounds: int = 2, max_repair: int = 3):
+                 repairer: StepRepairer | None = None, logic_executor: LogicStepExecutor | None = None,
+                 learner: RecipeLearner | None = None, max_rounds: int = 2, max_repair: int = 3):
         self.llm = llm
         self.library = library
         self.host = host
@@ -111,6 +111,7 @@ class RecipePipeline:
         self.max_repair = max_repair
         self.learner = learner if learner is not None else RecipeLearner(llm)
         self.repairer = repairer
+        self.logic_executor = logic_executor
         self.result: dict[str, Any] = {}
 
     async def build(self, ctx: LearnContext, *, base: Recipe | None = None, instruction: str | None = None,
@@ -143,7 +144,8 @@ class RecipePipeline:
         for round_no in range(1, self.max_rounds + 2):
             handle = self.host.open_run("modify", recipe, ctx.requirement)
             runner = RecipeRunner(recipe, self.library, handle.ws, field_mapping=ctx.field_mapping,
-                                  repairer=self.repairer, max_repair=self.max_repair, run_id=handle.run_id,
+                                  repairer=self.repairer, logic_executor=self.logic_executor,
+                                  memory_text=ctx.memory_text, max_repair=self.max_repair, run_id=handle.run_id,
                                   delivery_contract=delivery_contract)
             async for event in runner.run(self._sources(ctx), output_path=handle.output_path,
                                           history=self.host.history_metrics(recipe.id)):

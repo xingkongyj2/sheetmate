@@ -13,7 +13,7 @@ import { executionFileSize } from '@/composables/executionPresentation'
 import { flowInputFiles, flowOutputFiles } from '@/composables/recipeFlow'
 import { inspectorFileMatches } from '@/composables/recipeFlowInspector'
 import type { FlowFileNode } from '@/composables/recipeFlowInteraction'
-import { recipeStepTitle, recipeToolLabel } from '@/composables/recipeTools'
+import { outputRuleSummary, recipeStepTitle, recipeToolKind, recipeToolLabel } from '@/composables/recipeTools'
 import { useFilePreview } from '@/composables/useFilePreview'
 
 const props = withDefaults(defineProps<{
@@ -40,10 +40,24 @@ const inputFiles = computed(() => flowInputFiles(props.flow).map((item, index) =
   return { node, file: match(node), hint: linked.value ? '还没有文件' : '' }
 }))
 const outputFiles = computed(() => flowOutputFiles(props.flow).map((item, index) => {
-  const node: FlowFileNode = { key: `output:${index}`, direction: 'output', name: item.name, aliases: [], source: item.source, sources: [...(item.sources ?? [])], fileId: item.file_id }
+  const node: FlowFileNode = {
+    key: `output:${index}:${item.rule_id || item.name}`, direction: 'output', name: item.name, aliases: [],
+    source: item.source, sources: [...(item.sources ?? [])], fileId: item.file_id,
+    mode: item.mode, ruleId: item.rule_id, pattern: item.pattern, extensions: item.extensions,
+    minCount: item.min_count, maxCount: item.max_count, description: item.description,
+    sampleNames: item.sample_names, sampleCount: item.sample_count, stepId: item.step_id,
+  }
   const sheets = item.sources?.length || (item.source ? 1 : 0)
-  return { node, file: match(node), hint: linked.value ? '运行后生成' : sheets ? `${sheets} 张表` : '' }
+  const ruleHint = item.mode === 'dynamic'
+    ? (item.description || outputRuleSummary(item))
+    : linked.value ? '运行后生成' : sheets ? `${sheets} 张表` : ''
+  return { node, file: item.mode === 'dynamic' ? null : match(node), dynamic: item.mode === 'dynamic', hint: ruleHint }
 }))
+function stepInstruction(step: RecipeJSON['steps'][number]): string {
+  if (recipeToolKind(step) !== 'logic') return ''
+  const raw = step.params?.instruction
+  return typeof raw === 'string' ? raw.trim() : ''
+}
 </script>
 
 <template>
@@ -81,7 +95,8 @@ const outputFiles = computed(() => flowOutputFiles(props.flow).map((item, index)
               <span class="text-sm font-semibold leading-6" :title="step.name">{{ recipeStepTitle(step) }}</span>
               <span class="kind-tag">{{ recipeToolLabel(step) }}</span>
             </div>
-            <p v-if="step.description" class="mt-1 break-words text-[13px] leading-6 text-mute">{{ step.description }}</p>
+            <p v-if="stepInstruction(step)" class="mt-1.5 whitespace-pre-wrap break-words rounded-xl bg-paper/70 px-3 py-2 text-[13px] leading-6 text-[#2a2a38]">{{ stepInstruction(step) }}</p>
+            <p v-else-if="step.description" class="mt-1 break-words text-[13px] leading-6 text-mute">{{ step.description }}</p>
           </div>
         </li>
       </ol>
@@ -93,8 +108,11 @@ const outputFiles = computed(() => flowOutputFiles(props.flow).map((item, index)
         <li v-for="item in outputFiles" :key="item.node.key" class="file-row">
           <FileSpreadsheet class="size-5 shrink-0 text-ink" />
           <div class="min-w-0 flex-1">
-            <button v-if="item.file" type="button" class="file-name" :title="`查看 ${item.file.filename}`" @click="openFilePreview(item.file)">{{ item.node.name }}</button>
-            <span v-else class="file-name" :class="{ 'is-missing': linked }">{{ item.node.name }}</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button v-if="item.file" type="button" class="file-name" :title="`查看 ${item.file.filename}`" @click="openFilePreview(item.file)">{{ item.node.name }}</button>
+              <span v-else class="file-name" :class="{ 'is-missing': linked && !item.dynamic }">{{ item.node.name }}</span>
+              <span v-if="item.dynamic" class="kind-tag">动态规则</span>
+            </div>
             <p v-if="item.file || item.hint" class="mt-0.5 text-xs text-faint">{{ item.file ? fileMeta(item.file) : item.hint }}</p>
           </div>
           <span v-if="item.file" class="flex shrink-0 items-center">

@@ -1,7 +1,7 @@
 import type { ConversationDetail, RecipeEditRequest } from '../api/types.ts'
 import type { FlowSelection } from './recipeFlowInteraction.ts'
 
-const FOCUS_LABELS = { sql: 'SQL', python: '脚本', formula: '公式', name: '文件名' } as const
+const FOCUS_LABELS = { sql: 'SQL', python: '脚本', formula: '公式', logic: '逻辑描述', name: '文件名' } as const
 
 export interface RecipeEditDraft {
   title: string
@@ -37,7 +37,7 @@ export function storedRecipeEdit(value: unknown): RecipeEditRequest | null {
     !['modify', 'add', 'remove', 'replace'].includes(item.operation)) return null
   if (item.target.kind === 'step' && (!Number.isInteger(item.target.step_id) || item.target.step_id! < 1)) return null
   if (item.target.name !== undefined && typeof item.target.name !== 'string') return null
-  if (item.target.focus !== undefined && !['sql', 'python', 'formula', 'name'].includes(item.target.focus)) return null
+  if (item.target.focus !== undefined && !['sql', 'python', 'formula', 'logic', 'name'].includes(item.target.focus)) return null
   if (item.target.source !== undefined && typeof item.target.source !== 'string') return null
   for (const key of ['aliases', 'sources'] as const) {
     if (item.target[key] !== undefined && (!Array.isArray(item.target[key]) || !item.target[key]!.every((name) => typeof name === 'string'))) return null

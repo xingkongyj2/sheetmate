@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { FileCheck2, Sheet, LoaderCircle, Upload } from '@lucide/vue'
+import { Download, FileCheck2, Sheet, LoaderCircle, Upload } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 
 import { customerApi, fileApi } from '@/api'
@@ -28,6 +28,18 @@ const privacy = usePrivacyStatus(() => [...props.files, ...results.value].map((f
 const toast = useToast()
 const { confirmDelete } = useConfirm()
 const uploading = ref(false)
+const downloadingZip = ref(false)
+async function downloadAllOutputs() {
+  if (downloadingZip.value || results.value.length < 2) return
+  downloadingZip.value = true
+  try {
+    await fileApi.downloadZip(results.value.map((file) => file.file_id))
+  } catch (err) {
+    if (active) toast.error(errorText(err))
+  } finally {
+    downloadingZip.value = false
+  }
+}
 const uploadMenuOpen = ref(false)
 const uploadInput = ref<HTMLInputElement | null>(null)
 const uploadButton = ref<HTMLButtonElement | null>(null)
@@ -169,7 +181,20 @@ async function remove(file: FileInfo) {
         <p class="mt-2 text-sm text-faint">还没有输入文件</p>
       </div>
 
-      <h3 class="mb-3 mt-6 border-t border-line pt-6 text-[15px] font-semibold">输出文件</h3>
+      <div class="mb-3 mt-6 flex items-center gap-3 border-t border-line pt-6">
+        <h3 class="text-[15px] font-semibold">输出文件</h3>
+        <span v-if="results.length" class="text-xs tabular-nums text-faint">{{ results.length }}</span>
+        <button
+          v-if="results.length >= 2"
+          type="button"
+          class="btn-line ml-auto h-7 gap-1.5 px-2.5 py-0 text-xs"
+          :disabled="downloadingZip"
+          @click="downloadAllOutputs"
+        >
+          <LoaderCircle v-if="downloadingZip" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />
+          {{ downloadingZip ? '打包中…' : '打包下载全部 (.zip)' }}
+        </button>
+      </div>
       <WorkflowFileRow
         v-for="file in results" :key="file.file_id" :file="file" :privacy="privacy[file.file_id]"
         :badge="file.delivery_status === 'candidate' ? '待核验文件' : undefined" :rename-file="recipeId ? rename : undefined"

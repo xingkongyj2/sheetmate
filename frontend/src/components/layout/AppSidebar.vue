@@ -149,10 +149,10 @@ async function logout() {
         class="absolute bottom-12 left-3 z-30 w-52 animate-pop rounded-2xl border border-line bg-white p-1.5 shadow-xl"
         role="menu"
       >
-        <RouterLink v-if="isAdmin" :to="{ name: 'admin-overview' }" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="menuOpen = false">
+        <RouterLink v-if="isAdmin" :to="{ name: 'admin-overview' }" target="_blank" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="menuOpen = false">
           <AdminCenterIcon class="size-4" />管理中心
         </RouterLink>
-        <RouterLink :to="{ name: 'showcase' }" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="menuOpen = false">
+        <RouterLink :to="{ name: 'showcase' }" target="_blank" role="menuitem" class="flex items-center gap-2 rounded-xl px-3 py-2 text-sm hover:bg-paper" @click="menuOpen = false">
           <ProductShowcaseIcon class="size-4" />产品展示
         </RouterLink>
         <button role="menuitem" class="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-sm text-error hover:bg-error/5" @click="logout">

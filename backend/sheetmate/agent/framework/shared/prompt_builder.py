@@ -168,10 +168,17 @@ def build_system_prompt(ctx: AgentContext, message: str, *, thinking: bool = Fal
         + "。基于用户指定对象继续调整或重算，沿用结果名称；新结果核对成功后由系统替换当前交付，不自行删除文件。"
         if replacements else "\n本轮未选定替换目标；需要生成文件时作为独立结果交付，已有适用文件直接使用。"
     )
+    non_output_files = [f for f in files if f.get("kind") != "output"]
+    output_files = [f for f in files if f.get("kind") == "output"]
+    shown_files = [*non_output_files, *output_files[:30]]
+    omitted_output_files = max(0, len(output_files) - 30)
     file_lines = [f"- file_id={f['file_id']}「{f['filename']}」（{f.get('scope_label', '')}）"
                   + ("，图片附件（非工作簿，无工作表）" if (f.get("media_type") or "").startswith("image/") else "")
+                  + (f"，压缩包（含 {f['entry_count']} 个文件）" if f.get("archive") and f.get("entry_count") is not None else "，压缩包" if f.get("archive") else "")
                   + (f"，脚本 run_id={f['script_run_id']}（可查看脚本后继续调整）" if f.get("script_run_id") else "")
-                  for f in files]
+                  for f in shown_files]
+    if omitted_output_files:
+        file_lines.append(f"- （另有 {omitted_output_files} 个输出文件未展开，需要时调用 list_files 查看完整清单）")
     recipes = ctx.host.list_recipes() if ctx.table_filter is None else []
     recipe_blocks = _recipe_context_blocks(ctx, message, recipes)
     formula_menu = ""
