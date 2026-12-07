@@ -44,7 +44,16 @@ def input_snapshot(db: Any, conv: Conversation, baseline: dict[str, Any] | None 
             identities[record.id] = "missing"
     tables = {table.name: table.revision for table in conversations.workspace(conv.id).list_tables()
               if table.source == "uploaded" and (not table.file_id or table.file_id in identities)}
-    return {"customer_id": conv.customer_id, "recipe_id": conv.recipe_id, "files": identities, "tables": tables}
+    snapshot: dict[str, Any] = {
+        "customer_id": conv.customer_id,
+        "recipe_id": conv.recipe_id,
+        "files": identities,
+        "tables": tables,
+    }
+    cleanup_version = int((conv.workspace_cleanup_state or {}).get("version") or 0)
+    if cleanup_version > 0 or (baseline is not None and "workspace_cleanup_version" in baseline):
+        snapshot["workspace_cleanup_version"] = cleanup_version
+    return snapshot
 
 
 def latest_execution(db: Any, conversation_id: str) -> AgentExecution | None:
@@ -105,6 +114,8 @@ def execution_view(db: Any, conv: Conversation) -> dict[str, Any] | None:
             inputs = state_store.recovery_input_fingerprint(db, execution)
             if inputs.get("customer_id") != conv.customer_id or inputs.get("recipe_id") != conv.recipe_id:
                 reason = "客户或流程关联已变化，无法从旧进度继续。"
+            elif int(inputs.get("workspace_cleanup_version") or 0) != int((conv.workspace_cleanup_state or {}).get("version") or 0):
+                reason = "工作区中间数据已被清理，无法从旧进度继续，请重新发送需求。"
             else:
                 # Same check as claim_recovery: never offer a resume the claim would reject.
                 try:

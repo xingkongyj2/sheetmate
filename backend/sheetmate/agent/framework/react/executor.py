@@ -23,7 +23,11 @@ from typing import Any
 from uuid import uuid4
 
 from sheetmate.core.config import limits
-from sheetmate.agent.framework.shared.prompt_builder import build_customer_block, build_system_prompt
+from sheetmate.agent.framework.shared.prompt_builder import (
+    build_customer_block,
+    build_system_prompt,
+    build_workspace_cleanup_notice,
+)
 from sheetmate.agent.framework.react.completion import (
     MAX_COMPLETION_RETRIES,
     accept_with_conflicts,
@@ -378,6 +382,7 @@ class AgentExecutor:
             ContextBlock("system_policy", CHAT_SYSTEM, required=True),
             ContextBlock("customer", "## 当前客户资料\n" + build_customer_block(ctx), required=True),
             ContextBlock("business_memory", "## 已保存的长期记忆与当前流程规则\n" + (ctx.host.memory_text(message) or "（当前可用范围尚未保存记忆条目）"), required=True),
+            ContextBlock("workspace_cleanup", build_workspace_cleanup_notice(ctx), required=True),
             ContextBlock("table_memory", table_probe_context(ctx.ws, ctx.visible_tables(),
                          ctx.file_memory if ctx.table_filter is None else "", query=message), priority=20),
         ], stage="chat")

@@ -100,6 +100,7 @@ class AgentContext:
     enabled_tool_groups: set[str] = field(default_factory=set)
     requested_tool_groups: tuple[str, ...] = ()  # 复用本轮意图判断的语义提示，运行时仍可按需加载。
     evidence_store: dict[str, dict[str, Any]] = field(default_factory=dict)
+    workspace_cleanup_state: dict[str, Any] = field(default_factory=dict)  # 用户手动清理/删除中间数据的记录
     parallel_read_only: bool = False  # Internal: publish only this read's target-table probe cache.
 
     def visible_tables(self) -> list[TableInfo]:

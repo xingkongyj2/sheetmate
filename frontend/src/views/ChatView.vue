@@ -300,6 +300,9 @@ async function refreshSide() {
     const data = await conversationApi.get(props.id)
     if (!disposed && detail.value && version === sideRefreshVersion) {
       detail.value.tables = data.tables
+      if (viewing.value && !data.tables.some((item) => executionTableKey(item) === executionTableKey(viewing.value!))) {
+        viewing.value = null
+      }
       detail.value.files = data.files
       detail.value.recipes = data.recipes
       if (!savingTitle && metadataVersion === metadataRefreshVersion) {
@@ -308,6 +311,8 @@ async function refreshSide() {
       }
       detail.value.customer = data.customer
       detail.value.messages = data.messages
+      detail.value.running = data.running
+      detail.value.running_job = data.running_job
       detail.value.execution = data.execution
       detail.value.pending_steers = data.pending_steers
       steers.value = reconcileRunSteers(steers.value,
@@ -361,7 +366,7 @@ async function refreshMetadata() {
 watch([panelOpen, panelTab], ([open, tab]) => {
   clearTimeout(usageRefreshTimer)
   usagePendingSince = 0
-  if (open && (tab === 'usage' || tab === 'files' || tab === 'recipes')) void refreshSide()
+  if (open && (tab === 'usage' || tab === 'files' || tab === 'recipes' || tab === 'data')) void refreshSide()
   else scheduleUsageRefresh()
 })
 
@@ -1200,6 +1205,7 @@ function answer(option: string) {
       :message="selectedMessage"
       :messages="messages"
       :refreshing-usage="refreshingUsage"
+      :busy="streaming || reconnecting"
       v-model:active-tab="panelTab"
       v-model:width="panelWidth"
       @close="panelOpen = false"

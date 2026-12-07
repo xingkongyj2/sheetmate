@@ -27,9 +27,10 @@ const props = withDefaults(defineProps<{
   message: UiMessage | null
   messages?: UiMessage[]
   refreshingUsage?: boolean
+  busy?: boolean
   activeTab?: Tab
   width: number
-}>(), { activeTab: 'recipes', messages: () => [], refreshingUsage: false })
+}>(), { activeTab: 'recipes', messages: () => [], refreshingUsage: false, busy: false })
 const emit = defineEmits<{
   close: []; openTable: [table: TableBrief]; openFile: [file: FileInfo]; refresh: []
   'update:activeTab': [tab: Tab]
@@ -38,6 +39,8 @@ const emit = defineEmits<{
 const { confirmDelete } = useConfirm()
 const toast = useToast()
 const downloadingGroup = ref<string | null>(null)
+const clearingTables = ref(false)
+const taskRunning = computed(() => Boolean(props.busy || props.detail?.running))
 async function downloadGroupZip(groupKey: string, files: FileInfo[]) {
   if (downloadingGroup.value || files.length < 2) return
   downloadingGroup.value = groupKey
@@ -159,14 +162,44 @@ function sourceLabel(table: TableBrief): string {
   return table.run_id ? table.run_title || `运行 ${table.run_id}` : table.conversation_title || '当前会话'
 }
 async function drop(table: TableBrief) {
-  if (!props.detail || table.run_id || table.preview_only) return
+  if (!props.detail || table.run_id || table.preview_only || taskRunning.value) return
   const conversationId = props.detail.id
   if (!await confirmDelete({
     title: '删除这张表？', target: table.name,
-    description: `这张计算结果表将从「${sourceLabel(table)}」的工作区删除，上传的源文件会保留。`,
+    description: `这张计算结果表将从「${sourceLabel(table)}」的工作区删除，上传的源文件会保留，AI 后续也会同步感知该表已移除。`,
     confirmText: '删除表格',
     action: () => conversationApi.dropTable(conversationId, table.name, table.conversation_id ?? undefined),
   })) return
+  emit('refresh')
+}
+async function clearTables() {
+  if (!props.detail || !tables.value.length || clearingTables.value || taskRunning.value) return
+  const conversationId = props.detail.id
+  const boundCustomer = props.detail.customer
+  const count = tables.value.length
+  const hasRunTables = tables.value.some((table) => Boolean(table.run_id))
+  const scopeDesc = boundCustomer
+    ? `将清理当前对话及客户「${boundCustomer.name}」下你的全部 ${count} 项中间数据`
+    : `将清理当前对话的全部 ${count} 项中间数据`
+  const extraDesc = hasRunTables
+    ? '（含脚本/流程运行快照；清理后相关运行不再支持从中间步骤断点重跑）。上传的原始文件、正式输出文件与已保存流程都会保留，AI 后续也会同步感知这些中间数据已清理。'
+    : '。上传的原始文件、正式输出文件与已保存流程都会保留，AI 后续也会同步感知这些中间数据已清理。'
+  if (!await confirmDelete({
+    title: '清理全部中间数据？',
+    target: `共 ${count} 项中间数据`,
+    description: scopeDesc + extraDesc,
+    confirmText: '确认清理',
+    pendingText: '正在清理…',
+    action: async () => {
+      clearingTables.value = true
+      try {
+        await conversationApi.clearTables(conversationId)
+      } finally {
+        clearingTables.value = false
+      }
+    },
+  })) return
+  toast.success('已清理中间数据')
   emit('refresh')
 }
 async function removeFile(file: FileInfo) {
@@ -390,7 +423,22 @@ onBeforeUnmount(() => {
 
       <template v-else-if="tab === 'data'">
         <div>
-          <div class="label-mini mb-2 flex items-center gap-2">中间数据<span class="font-normal tabular-nums tracking-normal">{{ tables.length }}</span></div>
+          <div class="label-mini mb-2 flex items-center gap-2">
+            <span>中间数据</span>
+            <span class="font-normal tabular-nums tracking-normal">{{ tables.length }}</span>
+            <button
+              v-if="tables.length"
+              type="button"
+              class="btn-text ml-auto h-6 gap-1 px-1.5 text-[11px] font-medium text-mute hover:!text-error disabled:cursor-not-allowed disabled:opacity-45"
+              :disabled="clearingTables || taskRunning"
+              :title="taskRunning ? '任务运行中，完成后可清理中间数据' : '清理全部中间数据'"
+              aria-label="清理全部中间数据"
+              @click="clearTables"
+            >
+              <LoaderCircle v-if="clearingTables" class="size-3 animate-spin" /><Trash2 v-else class="size-3" />
+              {{ clearingTables ? '清理中…' : '清理' }}
+            </button>
+          </div>
           <div v-for="table in tables" :key="executionTableKey(table)" class="group mb-1.5 rounded-xl border border-line/80 bg-white px-3 py-2.5 transition hover:border-ink/20">
             <div class="flex items-center gap-2">
               <FileCheck2 v-if="table.role === 'expected'" class="size-4 shrink-0 text-[#4a4743]" />
@@ -401,7 +449,7 @@ onBeforeUnmount(() => {
             <div class="mt-1 truncate text-[11px] text-faint" :title="sourceLabel(table)">{{ [table.label, detail?.customer ? sourceLabel(table) : ''].filter(Boolean).join(' · ') }}</div>
             <div class="mt-2 flex gap-1 opacity-70 transition group-hover:opacity-100">
               <button class="btn-text px-1.5 text-xs" @click="emit('openTable', table)"><Eye class="size-3.5" />查看</button>
-              <button v-if="!table.run_id && !table.preview_only" class="btn-text px-1.5 text-xs hover:!text-error" :aria-label="`删除中间表 ${table.name}`" @click="drop(table)"><Trash2 class="size-3.5" />删除</button>
+              <button v-if="!table.run_id && !table.preview_only" class="btn-text px-1.5 text-xs hover:!text-error disabled:cursor-not-allowed disabled:opacity-45" :disabled="taskRunning" :title="taskRunning ? '任务运行中，完成后可删除' : undefined" :aria-label="`删除中间表 ${table.name}`" @click="drop(table)"><Trash2 class="size-3.5" />删除</button>
             </div>
           </div>
         </div>

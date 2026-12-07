@@ -183,9 +183,19 @@ def _assert_table_scope(ctx: AgentContext, names: list[str]) -> None:
     SQL or in a tool argument. A branch adds only its own derived tables to
     this allowlist after successful execution.
     """
+    cleaned_names = list(dict.fromkeys(str(name).strip() for name in names if str(name).strip()))
+    cleared = set((getattr(ctx, "workspace_cleanup_state", None) or {}).get("cleared_tables") or [])
+    if cleared:
+        for raw_name in cleaned_names:
+            if raw_name in cleared and ctx.ws.info(raw_name) is None:
+                existing = "、".join(t.name for t in ctx.visible_tables()) or "（没有表）"
+                raise ValueError(
+                    f"中间表「{raw_name}」已被用户清理，不再存在于当前工作区。现有的表：{existing}。"
+                    "如需该数据，请基于当前工作区表或文件重新计算。"
+                )
     if ctx.table_filter is None:
         return
-    for raw_name in dict.fromkeys(str(name).strip() for name in names if str(name).strip()):
+    for raw_name in cleaned_names:
         ctx.ws.require(raw_name)
         if raw_name not in ctx.table_filter:
             allowed = "、".join(sorted(ctx.table_filter)) or "当前分支表"

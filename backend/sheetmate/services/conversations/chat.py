@@ -218,6 +218,7 @@ def build_context(user_id: int, conversation_id: str, llm: Any) -> tuple[AgentCo
         restore_workspace_memories(ws, available_records)
         file_memory = file_memories_text(available_records, {t.file_id for t in ws.list_tables() if t.file_id})
         task_state = _hydrate_task(db, conversation_id, conv.task_state)
+        cleanup_state = dict(conv.workspace_cleanup_state or {})
         evidence_store = {}
         for previous in db.scalars(select(Message).where(
             Message.conversation_id == conversation_id, Message.role == "assistant",
@@ -232,7 +233,8 @@ def build_context(user_id: int, conversation_id: str, llm: Any) -> tuple[AgentCo
                             customer_id=customer_info["id"] if customer_info else None, ws=ws, recipe_id=recipe_id)
     ctx = AgentContext(mode=mode, ws=ws, library=library, host=host, llm=llm, conversation_id=conversation_id,
                        customer=customer_info, max_repair=settings.repair_max_attempts,
-                       verify_rounds=settings.verify_max_rounds, file_memory=file_memory)
+                       verify_rounds=settings.verify_max_rounds, file_memory=file_memory,
+                       workspace_cleanup_state=cleanup_state)
     ctx.task_state = task_state
     ctx.evidence_store = evidence_store
     return ctx, host
@@ -1604,6 +1606,28 @@ def _history_snapshot(conversation_id: str, current_message_id: int | None) -> t
         items = [{"id": m.id, "role": m.role, "content": _history_content(m)}
                  for m in rows if not is_llm_not_configured_message(m.role, m.content, m.events)
                  and ((m.meta or {}).get("steering") or {}).get("status") not in {"queued", "withdrawn"}]
+        cleanup_state = dict(conv.workspace_cleanup_state or {})
+        after_message_id = int(cleanup_state.get("after_message_id") or 0)
+        if cleanup_state.get("version") and after_message_id > 0:
+            cleared_tables = [str(n) for n in (cleanup_state.get("cleared_tables") or []) if isinstance(n, str) and n]
+            cleared_snapshots = int(cleanup_state.get("cleared_snapshots") or 0)
+            detail_parts = []
+            if cleared_tables:
+                shown = "、".join(cleared_tables[:10]) + (f" 等共 {len(cleared_tables)} 张" if len(cleared_tables) > 10 else "")
+                detail_parts.append(f"中间表：{shown}")
+            if cleared_snapshots > 0:
+                detail_parts.append(f"临时查询快照 {cleared_snapshots} 条")
+            if detail_parts:
+                target = next(
+                    (item for item in reversed(items) if item["role"] == "assistant" and int(item["id"]) <= after_message_id),
+                    None,
+                )
+                if target is not None:
+                    verb = "手动清理了工作区中间数据" if cleanup_state.get("action") == "clear_all" else "手动删除了工作区中间表"
+                    target["content"] += (
+                        f"\n（工作区状态变更：此后用户{verb}（{'；'.join(detail_parts)}），"
+                        "此前的历史中间数据已不再存在于工作区。）"
+                    )
         return conv.context_summary, conv.summary_until, items, primer
 
 

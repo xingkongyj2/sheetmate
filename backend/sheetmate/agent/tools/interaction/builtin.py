@@ -77,6 +77,28 @@ def _tool_inspect_evidence(args: dict[str, Any], ctx: AgentContext) -> ToolResul
         payload["facts"] = safe.get("facts")
     elif section == "args":
         payload["source_hint"] = "若参数以 script_id 引用代码，请用 section=text 取得 run_id，再调用 inspect_python_script 查看完整代码。"
+    cleanup_state = getattr(ctx, "workspace_cleanup_state", None) or {}
+    ws = getattr(ctx, "ws", None)
+    if cleanup_state.get("version") and ws is not None and isinstance(safe.get("facts"), dict):
+        cleared_set = set(cleanup_state.get("cleared_tables") or [])
+        stale_tables: list[str] = []
+        for entry in [*(safe["facts"].get("artifacts") or []), *(safe["facts"].get("source_tables") or [])]:
+            if not isinstance(entry, dict):
+                continue
+            table_name = entry.get("table")
+            if not isinstance(table_name, str) or not table_name:
+                continue
+            live = ws.info(table_name)
+            if live is None and (table_name in cleared_set or cleanup_state.get("action") == "clear_all"):
+                stale_tables.append(table_name)
+            elif live is not None and entry.get("revision") and live.revision != entry.get("revision") and table_name in cleared_set:
+                stale_tables.append(table_name)
+        if stale_tables:
+            unique_stale = list(dict.fromkeys(stale_tables))
+            payload["workspace_notice"] = (
+                f"注意：该历史证据涉及的中间表（{'、'.join(unique_stale[:10])}）已被用户清理或更新，"
+                "历史结果不再代表当前工作区中的可用表；如需使用请基于当前表或文件重新计算。"
+            )
     if sanitized_fields:
         payload["sanitized_fields"] = sanitized_fields
     return ToolResult(json.dumps(payload, ensure_ascii=False), summary="已回查原始执行证据")

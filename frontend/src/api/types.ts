@@ -461,6 +461,15 @@ export interface TablePage {
   rows: unknown[][]
 }
 
+export interface ClearedTablesResult {
+  tables: number
+  run_tables: number
+  snapshots: number
+  total: number
+  table_names: string[]
+  snapshot_labels?: string[]
+}
+
 export interface ConversationBrief {
   id: string
   recipe_id?: string | null

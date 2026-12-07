@@ -7,6 +7,7 @@ import type {
   CellDiffEntry,
   DiffKind,
   DiffOptions,
+  RowFilterMode,
   SheetDiffResult,
   SheetDiffStats,
   SheetPair,
@@ -1522,10 +1523,42 @@ function coordinateAlign(left: ExtractedSheet, right: ExtractedSheet, maxRow: nu
   return aligned
 }
 
-/** 过滤「仅看差异行」，在被折叠区间插入 fold 行 */
-function buildDisplayRows(aligned: RawAlignedRow[], onlyDiffRows: boolean, headerRowIdx = 0): AlignedRowMeta[] {
-  if (!onlyDiffRows) {
+/** 按过滤模式（all / diff / same）构建展示行，在被折叠区间插入 fold 行 */
+function buildDisplayRows(aligned: RawAlignedRow[], rowFilter: RowFilterMode, headerRowIdx = 0): AlignedRowMeta[] {
+  if (rowFilter === 'all') {
     return aligned.map((row) => ({ leftRow: row.leftRow, rightRow: row.rightRow, kind: row.kind }))
+  }
+
+  if (rowFilter === 'same') {
+    const keep = new Uint8Array(aligned.length)
+    let hasSame = false
+    for (let i = 0; i < aligned.length; i++) {
+      if (aligned[i]!.kind === 'same') {
+        keep[i] = 1
+        hasSame = true
+      }
+    }
+    if (hasSame && headerRowIdx >= 0 && headerRowIdx < aligned.length) {
+      keep[headerRowIdx] = 1
+    }
+
+    const out: AlignedRowMeta[] = []
+    let i = 0
+    while (i < aligned.length) {
+      if (keep[i]) {
+        const row = aligned[i]!
+        out.push({ leftRow: row.leftRow, rightRow: row.rightRow, kind: row.kind })
+        i++
+      } else {
+        let count = 0
+        while (i < aligned.length && !keep[i]) {
+          count++
+          i++
+        }
+        out.push({ leftRow: null, rightRow: null, kind: 'fold', foldKind: 'diff', omittedCount: count })
+      }
+    }
+    return out
   }
 
   const hasAnyDiff = aligned.some((r) => r.kind !== 'same')
@@ -1562,7 +1595,7 @@ function buildDisplayRows(aligned: RawAlignedRow[], onlyDiffRows: boolean, heade
         count++
         i++
       }
-      out.push({ leftRow: null, rightRow: null, kind: 'fold', omittedCount: count })
+      out.push({ leftRow: null, rightRow: null, kind: 'fold', foldKind: 'same', omittedCount: count })
     }
   }
   return out
@@ -1801,12 +1834,16 @@ export function computeSheetDiffSummary(
     addedRows: 0,
     deletedRows: 0,
     modifiedRows: 0,
+    sameRows: 0,
   }
 
   for (const row of aligned) {
-    if (row.kind === 'same') continue
     const lr = row.leftRow !== null ? left.rows[row.leftRow] : undefined
     const rr = row.rightRow !== null ? right.rows[row.rightRow] : undefined
+    if (row.kind === 'same') {
+      if ((lr?.cells.size ?? 0) > 0 || (rr?.cells.size ?? 0) > 0) stats.sameRows++
+      continue
+    }
     if (row.kind === 'added') stats.addedRows++
     else if (row.kind === 'deleted') stats.deletedRows++
     else if (row.kind === 'modified') stats.modifiedRows++
@@ -1845,8 +1882,11 @@ export function diffSheetSnapshots(
   const headerAlignedIdx = mapping.leftHeaderRow >= 0
     ? aligned.findIndex((r) => r.leftRow === mapping.leftHeaderRow)
     : 0
-  const displayRows = buildDisplayRows(aligned, options.onlyDiffRows, Math.max(0, headerAlignedIdx))
+  const rowFilter: RowFilterMode = options.rowFilter ?? (options.onlyDiffRows ? 'diff' : 'all')
+  const isFoldedMode = rowFilter !== 'all'
+  const displayRows = buildDisplayRows(aligned, rowFilter, Math.max(0, headerAlignedIdx))
 
+  // 基于全量对齐行计算准确统计（即使切换到「仅看差异」或「仅看相同」，统计数字仍保持全表真实值）
   const stats: SheetDiffStats = {
     total: 0,
     added: 0,
@@ -1856,6 +1896,28 @@ export function diffSheetSnapshots(
     addedRows: 0,
     deletedRows: 0,
     modifiedRows: 0,
+    sameRows: 0,
+  }
+
+  for (const row of aligned) {
+    const lr = row.leftRow !== null ? left.rows[row.leftRow] : undefined
+    const rr = row.rightRow !== null ? right.rows[row.rightRow] : undefined
+    if (row.kind === 'same') {
+      if ((lr?.cells.size ?? 0) > 0 || (rr?.cells.size ?? 0) > 0) stats.sameRows++
+      continue
+    }
+    if (row.kind === 'added') stats.addedRows++
+    else if (row.kind === 'deleted') stats.deletedRows++
+    else if (row.kind === 'modified') stats.modifiedRows++
+
+    for (const cmp of compareRowCells(lr, rr, mapping, useColMap)) {
+      stats.total++
+      stats[cmp.kind]++
+    }
+  }
+
+  if (rowFilter === 'same' && stats.sameRows === 0) {
+    notices.push('当前工作表没有完全相同的行。')
   }
 
   const diffs: CellDiffEntry[] = []
@@ -1875,9 +1937,6 @@ export function diffSheetSnapshots(
   for (let dRow = 0; dRow < displayRows.length; dRow++) {
     const meta = displayRows[dRow]!
     if (meta.kind === 'fold' || meta.kind === 'same') continue
-    if (meta.kind === 'added') stats.addedRows++
-    else if (meta.kind === 'deleted') stats.deletedRows++
-    else if (meta.kind === 'modified') stats.modifiedRows++
 
     const lr = meta.leftRow !== null ? left.rows[meta.leftRow] : undefined
     const rr = meta.rightRow !== null ? right.rows[meta.rightRow] : undefined
@@ -1887,8 +1946,6 @@ export function diffSheetSnapshots(
     let rDiffMap: Map<number, DiffKind> | undefined
 
     for (const cmp of comparisons) {
-      stats.total++
-      stats[cmp.kind]++
 
       if (cmp.leftCol !== null) {
         if (!lDiffMap) {
@@ -1995,7 +2052,9 @@ export function diffSheetSnapshots(
     const meta = displayRows[dRow]!
 
     if (meta.kind === 'fold') {
-      const label = `⋯ 已省略 ${meta.omittedCount ?? 0} 行未变化内容 ⋯`
+      const label = meta.foldKind === 'diff'
+        ? `⋯ 已省略 ${meta.omittedCount ?? 0} 行差异内容 ⋯`
+        : `⋯ 已省略 ${meta.omittedCount ?? 0} 行未变化内容 ⋯`
       leftRowData[dRow] = { h: 24 }
       rightRowData[dRow] = { h: 24 }
       const lRow: Record<number, ICellData> = {}
@@ -2109,8 +2168,8 @@ export function diffSheetSnapshots(
     if (Object.keys(rOutRow).length) rightCellData[dRow] = rOutRow
   }
 
-  const isLeftIdentity = !options.onlyDiffRows && displayRows.every((r, idx) => r.leftRow === idx)
-  const isRightIdentity = !options.onlyDiffRows && displayRows.every((r, idx) => r.rightRow === idx)
+  const isLeftIdentity = !isFoldedMode && displayRows.every((r, idx) => r.leftRow === idx)
+  const isRightIdentity = !isFoldedMode && displayRows.every((r, idx) => r.rightRow === idx)
   const leftMerges = remapMerges(left.sheet?.mergeData, leftOrigToDisplay, isLeftIdentity)
   const rightMerges = remapMerges(right.sheet?.mergeData, rightOrigToDisplay, isRightIdentity)
   if (leftMerges.dropped > 0 || rightMerges.dropped > 0) {
@@ -2132,7 +2191,7 @@ export function diffSheetSnapshots(
   let freeze = { xSplit: 0, ySplit: 0, startRow: -1, startColumn: -1 }
   if (baseFreeze && (baseFreeze.xSplit > 0 || baseFreeze.ySplit > 0)) {
     const canKeepY = baseFreeze.ySplit === 0 || (
-      !options.onlyDiffRows
+      !isFoldedMode
       && displayRows.length >= baseFreeze.ySplit
       && displayRows.slice(0, baseFreeze.ySplit).every((r, idx) => r.leftRow === idx && r.rightRow === idx)
     )

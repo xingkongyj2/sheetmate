@@ -78,7 +78,16 @@ def python_script_tools():
         tables = request.input_tables
         if tables is None:
             tables = [] if request.input_files else [table.name for table in ctx.visible_tables() if table.role != "expected"]
-        if any(name not in visible for name in tables):
+        missing = [name for name in tables if name not in visible]
+        if missing:
+            cleared = set((getattr(ctx, "workspace_cleanup_state", None) or {}).get("cleared_tables") or [])
+            cleared_hits = [name for name in missing if name in cleared]
+            if cleared_hits:
+                existing = "、".join(sorted(visible)) or "（没有表）"
+                raise ValueError(
+                    f"中间表「{'、'.join(cleared_hits)}」已被用户清理，不再存在于当前工作区。现有的表：{existing}。"
+                    "如需该数据，请基于当前工作区表或文件重新计算。"
+                )
             raise ValueError("input_tables 只能使用当前可见的工作区表名")
         if len(tables) > 20:
             raise ValueError("一次脚本最多传入 20 张表，请显式选择 input_tables")

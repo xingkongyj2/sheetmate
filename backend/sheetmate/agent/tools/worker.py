@@ -155,6 +155,7 @@ def _snapshot_request(name: str, args: dict[str, Any], ctx: Any) -> dict[str, An
     return {"name": name, "args": args, "state": state, "mode": ctx.mode,
             "conversation_id": ctx.conversation_id, "table_filter": ctx.table_filter,
             "customer": ctx.customer, "formulas": [formula.model_dump() for formula in ctx.library.customer_specs()],
+            "workspace_cleanup_state": getattr(ctx, "workspace_cleanup_state", None) or {},
             "incremental": dependencies is not None, "reserved_names": reserved_names}
 
 
@@ -256,7 +257,8 @@ def main(source: Path, output: Path) -> None:
         ctx = AgentContext(mode=request["mode"], ws=ws,
                            library=FormulaLibrary([Formula.model_validate(item) for item in request["formulas"]]),
                            host=None, llm=None, conversation_id=request["conversation_id"], customer=request["customer"],
-                           table_filter=request["table_filter"])
+                           table_filter=request["table_filter"],
+                           workspace_cleanup_state=request.get("workspace_cleanup_state") or {})
         tool = ToolRegistry().find(request["name"], ctx)
         if tool is None or not tool.process_safe or tool.run is None:
             raise ValueError("该工具不支持隔离数据计算。")

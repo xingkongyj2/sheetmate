@@ -31,6 +31,8 @@ class Conversation(Base):
     task_state: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     # 对话里待用户确认的流程删除目标；确认只作用于本次列出的 ID。
     pending_recipe_deletion: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    # 用户主动清理/删除工作区中间数据的状态，供 AI 在后续轮次知晓历史中间表已不存在
+    workspace_cleanup_state: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 

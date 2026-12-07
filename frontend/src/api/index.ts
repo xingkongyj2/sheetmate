@@ -6,6 +6,7 @@ import { parseLLMConfig } from './llmConfig'
 import { getStream, postStream, type StreamOptions } from './sse'
 import type {
   AgentEvent,
+  ClearedTablesResult,
   ConversationBrief,
   ConversationDetail,
   CustomerCard,
@@ -174,6 +175,8 @@ export const conversationApi = {
       .data.table,
   dropTable: async (id: string, name: string, sourceConversationId?: string) =>
     http.delete(`/conversations/${id}/tables/${encodeURIComponent(name)}`, { params: { source_conversation_id: sourceConversationId } }),
+  clearTables: async (id: string) =>
+    (await http.delete<{ ok: boolean; cleared: ClearedTablesResult }>(`/conversations/${id}/tables`)).data.cleared,
   setTableRole: async (id: string, name: string, role: 'input' | 'expected', sourceConversationId?: string) =>
     (await http.put<{ table: TableBrief }>(`/conversations/${id}/tables/${encodeURIComponent(name)}/role`, { role }, { params: { source_conversation_id: sourceConversationId } })).data.table,
   stop: async (id: string) => http.post(`/conversations/${id}/stop`),

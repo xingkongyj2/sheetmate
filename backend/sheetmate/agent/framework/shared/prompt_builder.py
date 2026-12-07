@@ -48,6 +48,53 @@ def _step_code_rule(edit: dict[str, Any]) -> str:
             "用户只是询问这段内容的含义时，解释即可，不要修改。")
 
 
+def build_workspace_cleanup_notice(ctx: AgentContext) -> str:
+    """把用户手动清理/删除中间数据的事实转换成简明提示，避免 AI 误以为历史中间表仍存在。"""
+    state = getattr(ctx, "workspace_cleanup_state", None) or {}
+    if not isinstance(state, dict) or not state.get("version"):
+        return ""
+    ws = getattr(ctx, "ws", None)
+    live_names = {table.name for table in ws.list_tables()} if ws is not None else set()
+    cleared_tables = [str(name) for name in (state.get("cleared_tables") or []) if isinstance(name, str) and name]
+    missing_cleared = [name for name in cleared_tables if name not in live_names]
+    recreated = [name for name in cleared_tables if name in live_names]
+    cleared_snapshots = int(state.get("cleared_snapshots") or 0)
+    action = str(state.get("action") or "clear_all")
+    cleared_at = str(state.get("cleared_at") or "").replace("T", " ").strip()
+    if not missing_cleared and not recreated and cleared_snapshots <= 0:
+        return ""
+
+    when = f"（时间：{cleared_at}）" if cleared_at else ""
+    action_label = "清理了工作区中间数据" if action == "clear_all" else "删除了部分工作区中间表"
+    lines = ["## 工作区中间数据清理状态（以当前工作区实时状态为准）"]
+    if missing_cleared:
+        shown = "、".join(f"「{name}」" for name in missing_cleared[:15])
+        if len(missing_cleared) > 15:
+            shown += f" 等共 {len(missing_cleared)} 张"
+        summary = f"用户已手动{action_label}{when}：以下历史中间表/运行快照已从工作区删除，当前不再存在：{shown}"
+        if cleared_snapshots > 0:
+            summary += f"（另清理了 {cleared_snapshots} 条临时查询预览快照）"
+        summary += "。"
+        lines.append(summary)
+    elif cleared_snapshots > 0:
+        lines.append(f"用户已手动{action_label}{when}：已清理 {cleared_snapshots} 条历史临时查询预览快照。")
+    else:
+        lines.append(f"用户曾手动{action_label}{when}，此前历史对话中提到的旧版中间数据已被清理。")
+
+    if recreated:
+        shown_recreated = "、".join(f"「{name}」" for name in recreated[:10])
+        if len(recreated) > 10:
+            shown_recreated += f" 等 {len(recreated)} 张"
+        lines.append(f"以下同名表为清理后新生成，请以当前工作区中的最新版本为准：{shown_recreated}。")
+
+    lines.append("上传的原始文件/输入表、正式输出文件与已保存流程均保留。")
+    lines.append(
+        "- 不要引用、查询或假定已清理的历史中间表仍存在，也不要仅凭历史对话中旧助手回复声称它们仍在工作区。"
+        "若用户询问这些中间数据，直接如实说明已被用户清理；若后续任务需要相关数据，请基于当前工作区表或文件重新计算。"
+    )
+    return "\n".join(lines)
+
+
 def build_customer_block(ctx: AgentContext) -> str:
     """客户身份独立于聊天历史和所选流程，每轮从宿主提供的最新资料构建。"""
     if not ctx.customer:
@@ -231,6 +278,7 @@ def build_system_prompt(ctx: AgentContext, message: str, *, thinking: bool = Fal
                      "（还没有表，可直接根据用户文字或资料新建工作簿）" if ctx.mode == "create" else
                      "（还没有表；可回答问题，需要处理现有数据时再加载 Excel / CSV）")), priority=80,
                      scope=scope, references=tuple(t.name for t in tables), retrieve="调用 table_info / preview_table 读取当前版本结构。"),
+        ContextBlock("workspace_cleanup", build_workspace_cleanup_notice(ctx), required=True),
         ContextBlock("files", "## 可加载的文件\n" + ("\n".join(file_lines) or "（没有）"), priority=50,
                      scope=scope, references=tuple(str(f["file_id"]) for f in files), retrieve="调用 list_files 按范围查找可访问原文件。"),
         ContextBlock("table_memory", table_probe_context(ctx.ws, tables, ctx.file_memory if ctx.table_filter is None else "", query=message),

@@ -6,6 +6,9 @@ export type DiffKind = 'added' | 'deleted' | 'modified' | 'formula'
 /** 行对齐模式：智能行对齐（支持增删行插入占位） / 按原始坐标对齐 */
 export type AlignMode = 'smart' | 'coordinate'
 
+/** 行显示过滤：全部行 / 仅看差异 / 仅看相同 */
+export type RowFilterMode = 'all' | 'diff' | 'same'
+
 /** 工作表配对状态 */
 export type SheetMatchKind = 'matched' | 'added' | 'deleted' | 'manual'
 
@@ -35,8 +38,10 @@ export interface AlignedRowMeta {
   /** 渲染行在右表中的原始 0-based 行号；删除行或折叠行为 null */
   rightRow: number | null
   kind: 'same' | 'modified' | 'added' | 'deleted' | 'fold'
-  /** 仅 fold 行有值：被省略的未变化行数 */
+  /** 仅 fold 行有值：被省略的未变化或差异行数 */
   omittedCount?: number
+  /** 仅 fold 行有值：被省略行的类型（same=未变化行，diff=差异行） */
+  foldKind?: 'same' | 'diff'
 }
 
 /** 单条单元格差异明细 */
@@ -76,6 +81,7 @@ export interface SheetDiffStats {
   addedRows: number
   deletedRows: number
   modifiedRows: number
+  sameRows: number
   truncated?: boolean
 }
 
@@ -83,6 +89,8 @@ export interface SheetDiffStats {
 export interface DiffOptions {
   alignMode: AlignMode
   onlyDiffRows: boolean
+  /** 优先于 onlyDiffRows：all=全部，diff=仅看差异，same=仅看相同 */
+  rowFilter?: RowFilterMode
   showFormulas: boolean
   preserveStyles: boolean
 }

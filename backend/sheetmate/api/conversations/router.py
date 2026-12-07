@@ -194,12 +194,19 @@ def table_page(conversation_id: str, name: str, offset: int = 0, limit: int = 50
     return {"ok": True, "table": conv_service.workspace(source.id).page(name, offset, min(limit, 500))}
 
 
+@router.delete("/{conversation_id}/tables")
+def clear_tables(conversation_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
+    cleared = conv_service.clear_intermediate_tables(db, user, conversation_id)
+    db.commit()
+    return {"ok": True, "cleared": cleared}
+
+
 @router.delete("/{conversation_id}/tables/{name}")
 def drop_table(conversation_id: str, name: str, source_conversation_id: str | None = None,
                db: Session = Depends(get_db), user: User = Depends(current_user)) -> dict[str, Any]:
-    source = conv_service.table_source(db, user, conversation_id, source_conversation_id)
-    conv_service.workspace(source.id).drop(name)
-    return {"ok": True}
+    result = conv_service.drop_intermediate_table(db, user, conversation_id, name, source_conversation_id)
+    db.commit()
+    return {"ok": True, **result}
 
 
 @router.put("/{conversation_id}/tables/{name}/role")

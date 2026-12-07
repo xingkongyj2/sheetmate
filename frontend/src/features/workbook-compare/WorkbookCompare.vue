@@ -28,22 +28,23 @@ import { executionFileGroups, executionFileSize } from '@/composables/executionP
 
 import type { SheetMeta } from '../workbook-preview/excel'
 import ZoomControl from '../workbook-preview/ZoomControl.vue'
-import type { CellPos, CompareViewer, ScrollSyncState } from './compare-viewer'
+import type { CellPos, CompareViewer, RowHeightChange, ScrollSyncState } from './compare-viewer'
 import CompareUrlInput from './CompareUrlInput.vue'
 import { buildSheetPairs } from './diff'
-import type { CellDiffEntry, CompareSource, DiffOptions, SheetDiffResult, SheetPair } from './types'
+import type { CellDiffEntry, CompareSource, DiffOptions, RowFilterMode, SheetDiffResult, SheetPair } from './types'
 import { isSameCompareSource } from './url'
 import { createCompareWorker, type CompareSide, type CompareWorkerClient } from './worker-client'
 
-// ---- 比对选项（支持切换智能行对齐/坐标对齐、仅看差异、显示公式） ----
+// ---- 比对选项（支持切换智能行对齐/坐标对齐、全部/仅看差异/仅看相同、显示公式） ----
 const alignMode = ref<DiffOptions['alignMode']>('smart')
-const onlyDiffRows = ref(false)
+const rowFilter = ref<RowFilterMode>('all')
 const showFormulas = ref(false)
 const activeDiffIndex = ref(-1)
 
 const currentDiffOptions = computed<DiffOptions>(() => ({
   alignMode: alignMode.value,
-  onlyDiffRows: onlyDiffRows.value,
+  onlyDiffRows: rowFilter.value === 'diff',
+  rowFilter: rowFilter.value,
   showFormulas: showFormulas.value,
   preserveStyles: true,
 }))
@@ -117,6 +118,8 @@ let leftSelUnsub: (() => void) | null = null
 let rightSelUnsub: (() => void) | null = null
 let leftZoomUnsub: (() => void) | null = null
 let rightZoomUnsub: (() => void) | null = null
+let leftRowHeightUnsub: (() => void) | null = null
+let rightRowHeightUnsub: (() => void) | null = null
 
 let worker: CompareWorkerClient | null = null
 let viewerModulePromise: Promise<typeof import('./compare-viewer')> | null = null
@@ -174,6 +177,26 @@ function loadViewerModule() {
   return viewerModulePromise
 }
 
+function syncLazyRowHeights(source: CompareSide, changes: RowHeightChange[]) {
+  if (!hasBothFiles.value || !leftViewer || !rightViewer || !changes.length) return
+  const sourceViewer = source === 'left' ? leftViewer : rightViewer
+  const targetViewer = source === 'left' ? rightViewer : leftViewer
+  const mismatched: Record<number, number> = {}
+  let hasMismatch = false
+  for (const { row, height } of changes) {
+    const otherH = targetViewer.getRowHeight(row)
+    if (Math.abs(height - otherH) > 0.5) {
+      mismatched[row] = Math.max(height, otherH)
+      hasMismatch = true
+    }
+  }
+  if (!hasMismatch) return
+  leftViewer.syncRowHeights(mismatched)
+  rightViewer.syncRowHeights(mismatched)
+  const currentScroll = sourceViewer.getScrollState()
+  if (currentScroll) targetViewer.setScrollState(currentScroll)
+}
+
 async function ensureLeftViewer(): Promise<CompareViewer | null> {
   await nextTick()
   if (!leftHost.value) return null
@@ -193,6 +216,9 @@ async function ensureLeftViewer(): Promise<CompareViewer | null> {
     leftZoomUnsub = leftViewer.onZoom((ratio: number) => {
       zoom.value = ratio
       if (hasBothFiles.value) rightViewer?.setZoom(ratio)
+    })
+    leftRowHeightUnsub = leftViewer.onRowHeightChange((changes) => {
+      syncLazyRowHeights('left', changes)
     })
   }
   return leftViewer
@@ -218,6 +244,9 @@ async function ensureRightViewer(): Promise<CompareViewer | null> {
       zoom.value = ratio
       if (hasBothFiles.value) leftViewer?.setZoom(ratio)
     })
+    rightRowHeightUnsub = rightViewer.onRowHeightChange((changes) => {
+      syncLazyRowHeights('right', changes)
+    })
   }
   return rightViewer
 }
@@ -226,9 +255,11 @@ function disposeRightViewer() {
   rightScrollUnsub?.()
   rightSelUnsub?.()
   rightZoomUnsub?.()
+  rightRowHeightUnsub?.()
   rightScrollUnsub = null
   rightSelUnsub = null
   rightZoomUnsub = null
+  rightRowHeightUnsub = null
   rightViewer?.dispose()
   rightViewer = null
   rightHost.value?.replaceChildren()
@@ -289,8 +320,9 @@ function setAlignMode(mode: DiffOptions['alignMode']) {
   if (hasBothFiles.value) void runDiffForCurrentSheet()
 }
 
-function toggleOnlyDiffRows() {
-  onlyDiffRows.value = !onlyDiffRows.value
+function setRowFilter(mode: RowFilterMode) {
+  if (rowFilter.value === mode) return
+  rowFilter.value = mode
   if (hasBothFiles.value) void runDiffForCurrentSheet()
 }
 
@@ -496,6 +528,30 @@ async function runDiffForCurrentSheet() {
       rv?.show(result.rightWorkbook),
     ])
     if (req !== diffRequestSeq) return
+
+    // autoFitSheetRows 会按各自文本换行独立撑高行高（例如左侧删除行多行换行而右侧占位行为空），
+    // 渲染后对高度不一致的行在左右两栏同时锁定统一最大高度，确保任意滚动与缩放下同一行号严格齐平。
+    const rowTotal = result.rowMap.length
+    if (lv && rv && rowTotal > 0) {
+      const leftHeights = lv.getRowHeights(rowTotal)
+      const rightHeights = rv.getRowHeights(rowTotal)
+      const count = Math.min(leftHeights.length, rightHeights.length)
+      const mismatched: Record<number, number> = {}
+      let hasMismatch = false
+      for (let r = 0; r < count; r++) {
+        const lh = leftHeights[r] ?? 20
+        const rh = rightHeights[r] ?? 20
+        if (Math.abs(lh - rh) > 0.5) {
+          mismatched[r] = Math.max(lh, rh)
+          hasMismatch = true
+        }
+      }
+      if (hasMismatch) {
+        lv.syncRowHeights(mismatched)
+        rv.syncRowHeights(mismatched)
+      }
+    }
+
     if (zoom.value !== 1) {
       lv?.setZoom(zoom.value)
       rv?.setZoom(zoom.value)
@@ -649,6 +705,7 @@ onBeforeUnmount(() => {
   leftScrollUnsub?.()
   leftSelUnsub?.()
   leftZoomUnsub?.()
+  leftRowHeightUnsub?.()
   leftViewer?.dispose()
   disposeRightViewer()
   worker?.dispose()
@@ -786,6 +843,7 @@ onBeforeUnmount(() => {
           <CheckCircle2 class="size-3.5" />两表内容完全一致
         </span>
         <template v-else>
+          <span v-if="diffResult.stats.sameRows > 0" class="rounded-full bg-black/[0.05] px-2 py-0.5 text-[11px] font-medium tabular-nums text-mute">相同 {{ diffResult.stats.sameRows }} 行</span>
           <span v-if="diffResult.stats.added > 0" class="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-emerald-700">新增 +{{ diffResult.stats.added }}</span>
           <span v-if="diffResult.stats.deleted > 0" class="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-rose-700">删除 -{{ diffResult.stats.deleted }}</span>
           <span v-if="diffResult.stats.modified > 0" class="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-amber-800">修改 {{ diffResult.stats.modified }}</span>
@@ -830,16 +888,35 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <button
-          type="button"
-          class="cmp-toggle-btn"
-          :class="{ 'is-active': onlyDiffRows }"
-          :aria-pressed="onlyDiffRows"
-          title="折叠未变化的连续行，仅显示差异及上下文"
-          @click="toggleOnlyDiffRows"
-        >
-          仅看差异
-        </button>
+        <div class="inline-flex items-center rounded-lg border border-line bg-white p-0.5 text-[11.5px]" role="group" aria-label="行显示筛选">
+          <button
+            type="button"
+            class="rounded-md px-2 py-0.5 transition"
+            :class="rowFilter === 'all' ? 'bg-ink font-medium text-white' : 'text-mute hover:text-ink'"
+            title="展示全部行"
+            @click="setRowFilter('all')"
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-2 py-0.5 transition"
+            :class="rowFilter === 'diff' ? 'bg-ink font-medium text-white' : 'text-mute hover:text-ink'"
+            title="折叠未变化的连续行，仅显示差异及上下文"
+            @click="setRowFilter('diff')"
+          >
+            仅看差异
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-2 py-0.5 transition"
+            :class="rowFilter === 'same' ? 'bg-ink font-medium text-white' : 'text-mute hover:text-ink'"
+            title="折叠全部新增、删除和修改行，仅保留完全相同的行"
+            @click="setRowFilter('same')"
+          >
+            仅看相同
+          </button>
+        </div>
         <button
           type="button"
           class="cmp-toggle-btn"

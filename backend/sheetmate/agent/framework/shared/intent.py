@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sheetmate.agent.memory.short_term.context import stage_history
+from sheetmate.agent.framework.shared.prompt_builder import build_workspace_cleanup_notice
 from sheetmate.agent.framework.shared.schemas import INTENT_SCHEMA
 from sheetmate.agent.llm.client import LLMError
 from sheetmate.agent.llm.prompts import INTENT_PROMPT
@@ -107,6 +108,7 @@ async def infer_request(llm: Any, ctx: AgentContext, message: str, history: list
             "replaceable": (file.get("kind") == "output" and not file.get("intermediate")
                             and file.get("delivery_status") in {None, "final"}),
         })
+    cleanup_notice = build_workspace_cleanup_notice(ctx)
     context = {
         "customer": ctx.customer,
         "recipe_edit": ctx.recipe_edit or None,
@@ -116,6 +118,7 @@ async def infer_request(llm: Any, ctx: AgentContext, message: str, history: list
         "tables": [{"name": table.name, "role": table.role, "columns": table.column_names,
                     "file_id": table.file_id, "filename": table.filename, "created_by": table.created_by}
                    for table in ctx.visible_tables()],
+        **({"workspace_cleanup": cleanup_notice} if cleanup_notice else {}),
         "plan_steps": plan_steps or [],
         "files": listed_files,
         **({"output_batches": output_batches} if output_batches else {}),

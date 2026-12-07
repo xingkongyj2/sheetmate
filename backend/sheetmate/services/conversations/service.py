@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from sheetmate.core.config.settings import settings
@@ -35,7 +35,8 @@ from sheetmate.services.workflows import runs as run_service
 from sheetmate.core.observability.conversation_log import delete_conversation_log
 from sheetmate.services.scripts.cleanup import queue_unreferenced_scope_scripts
 from sheetmate.services.identity.auth import require_customer
-from sheetmate.core.errors import Forbidden, NotFound, ServiceError
+from sheetmate.services.execution.jobs import jobs
+from sheetmate.core.errors import Conflict, Forbidden, NotFound, ServiceError
 
 conversation_workspaces = WorkspaceManager(settings.workspaces_dir, max_open=24)
 
@@ -158,21 +159,85 @@ def message_dict(m: Message, *, recipe_flows: dict[tuple[str, int], dict[str, An
             "created_at": m.created_at.isoformat()}
 
 
+_MAX_RECORDED_CLEARED_TABLES = 50
+
+
+def _intermediate_scope(db: Session, conv: Conversation) -> tuple[list[Conversation], dict[str, Conversation], list[Run]]:
+    """统一当前会话可见与可清理的中间数据范围，严格隔离不同用户的私有会话。"""
+    sources = list(db.scalars(select(Conversation).where(
+        Conversation.customer_id == conv.customer_id,
+        Conversation.user_id == conv.user_id,
+    ).order_by(Conversation.created_at, Conversation.id))) if conv.customer_id else [conv]
+    source_by_id = {source.id: source for source in sources}
+    run_condition = (
+        and_(
+            Run.customer_id == conv.customer_id,
+            or_(Run.conversation_id.is_(None), Run.conversation_id.in_(source_by_id)),
+        )
+        if conv.customer_id
+        else Run.conversation_id == conv.id
+    )
+    resource_runs = list(db.scalars(select(Run).where(run_condition).order_by(Run.created_at, Run.id)))
+    return sources, source_by_id, resource_runs
+
+
+def _is_ephemeral_table_event(event: Any) -> bool:
+    if not isinstance(event, dict) or event.get("type") != "table":
+        return False
+    table = event.get("table")
+    if not isinstance(table, dict):
+        return False
+    return not table.get("name") or bool(table.get("ephemeral"))
+
+
+def _record_workspace_cleanup(
+    db: Session,
+    conversations: list[Conversation],
+    *,
+    action: str,
+    table_names: list[str],
+    snapshot_count: int = 0,
+) -> None:
+    cleaned_names = list(dict.fromkeys(str(name).strip() for name in table_names if isinstance(name, str) and name.strip()))
+    if not cleaned_names and snapshot_count <= 0:
+        return
+    now_iso = datetime.now().replace(microsecond=0).isoformat()
+    seen_ids: set[str] = set()
+    for target in conversations:
+        if target.id in seen_ids:
+            continue
+        seen_ids.add(target.id)
+        prev = dict(target.workspace_cleanup_state or {})
+        latest_message_id = int(db.scalar(
+            select(func.max(Message.id)).where(Message.conversation_id == target.id)
+        ) or 0)
+        prev_names = [str(item) for item in (prev.get("cleared_tables") or []) if isinstance(item, str) and item]
+        merged_names = list(dict.fromkeys([*prev_names, *cleaned_names]))[-_MAX_RECORDED_CLEARED_TABLES:]
+        prev_snapshots = int(prev.get("cleared_snapshots") or 0)
+        next_snapshots = prev_snapshots + max(0, int(snapshot_count))
+        target.workspace_cleanup_state = {
+            "version": int(prev.get("version") or 0) + 1,
+            "action": action,
+            "cleared_at": now_iso,
+            "after_message_id": max(int(prev.get("after_message_id") or 0), latest_message_id),
+            "cleared_tables": merged_names,
+            "cleared_snapshots": next_snapshots,
+            "last_cleared_tables": cleaned_names[:_MAX_RECORDED_CLEARED_TABLES],
+            "last_cleared_snapshots": max(0, int(snapshot_count)),
+        }
+
+
 def detail(db: Session, conv: Conversation) -> dict[str, Any]:
     # 展示范围跟客户绑定一致，但执行仍使用各会话独立的工作区，避免同名表互相覆盖。
     scope = {"customer_id": conv.customer_id} if conv.customer_id else {"conversation_id": conv.id}
     files = file_service.list_files(db, customer_id=conv.customer_id, conversation_id=conv.id)
     available_files = {record.id for record in files}
     recipes = recipe_service.latest_records(db, **scope)
-    sources = list(db.scalars(select(Conversation).where(
-        Conversation.customer_id == conv.customer_id,
-        Conversation.user_id == conv.user_id,
-    ).order_by(Conversation.created_at, Conversation.id))) if conv.customer_id else [conv]
+    sources, source_by_id, resource_runs = _intermediate_scope(db, conv)
     tables = []
     for source in sources:
         tables.extend(_table_brief(t, conversation=source) for t in conversation_workspaces.existing_tables(source.id)
                       if t.source != "uploaded" or not t.file_id or t.file_id in available_files)
-    source_by_id = {source.id: source for source in sources}
     # 只读查询不会创建工作区表；保留已展示的有限预览，方便排查本次处理使用过的数据。
     snapshots = db.execute(select(Message.id, Message.conversation_id, Message.events, Message.created_at)
                            .where(Message.conversation_id.in_(source_by_id), Message.role == "assistant")
@@ -180,13 +245,9 @@ def detail(db: Session, conv: Conversation) -> dict[str, Any]:
     for message_id, conversation_id, events, created_at in snapshots:
         source = source_by_id[conversation_id]
         for event_index, event in enumerate(events or []):
-            if not isinstance(event, dict):
+            if not _is_ephemeral_table_event(event) or event.get("cleared"):
                 continue
-            table = event.get("table")
-            if event.get("type") != "table" or not isinstance(table, dict):
-                continue
-            if table.get("name") and not table.get("ephemeral"):
-                continue
+            table = event["table"]
             columns = table.get("columns") or []
             preview = (table.get("preview") or [])[:20]
             label = table.get("label") or ""
@@ -198,15 +259,6 @@ def detail(db: Session, conv: Conversation) -> dict[str, Any]:
                            "snapshot_id": f"{message_id}:{event_index}",
                            "conversation_id": source.id, "conversation_title": source.title,
                            "created_at": created_at.isoformat()})
-    run_condition = (
-        and_(
-            Run.customer_id == conv.customer_id,
-            or_(Run.conversation_id.is_(None), Run.conversation_id.in_(source_by_id)),
-        )
-        if conv.customer_id
-        else Run.conversation_id == conv.id
-    )
-    resource_runs = list(db.scalars(select(Run).where(run_condition).order_by(Run.created_at, Run.id)))
     for run in resource_runs:
         for table in run_service.run_workspaces.existing_tables(run.id):
             if table.source != "computed":
@@ -254,6 +306,120 @@ def table_source(db: Session, user: User, conversation_id: str,
     if source is None or not conv.customer_id or source.customer_id != conv.customer_id or source.user_id != conv.user_id:
         raise Forbidden("只能查看或清理本会话或当前客户的中间数据")
     return source
+
+
+def drop_intermediate_table(
+    db: Session,
+    user: User,
+    conversation_id: str,
+    name: str,
+    source_conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """删除单张中间表，并同步记录清理状态，确保后续 AI 知晓该表已不存在。"""
+    conv = get_conversation(db, user, conversation_id)
+    source = table_source(db, user, conversation_id, source_conversation_id)
+    if jobs.running(source.id) or jobs.running(conv.id):
+        raise Conflict("当前任务正在运行，请等待完成或停止后再删除中间数据")
+    existing = next((t for t in conversation_workspaces.existing_tables(source.id) if t.name == name), None)
+    if existing is None:
+        return {"deleted": False, "name": name}
+    if existing.source == "uploaded":
+        raise ServiceError("上传的原始数据表请通过文件列表删除")
+    if conv.customer_id:
+        targets, _, _ = _intermediate_scope(db, conv)
+    else:
+        targets = [source] if source.id == conv.id else [source, conv]
+    _record_workspace_cleanup(db, targets, action="drop_table", table_names=[name])
+    db.flush()
+    source_id = source.id
+    file_service.defer_after_commit(db, lambda: conversation_workspaces.get(source_id).drop(name))
+    return {"deleted": True, "name": name}
+
+
+def clear_intermediate_tables(db: Session, user: User, conversation_id: str) -> dict[str, Any]:
+    """清理当前视图范围内的全部中间数据（会话中间表、运行快照表与临时查询预览）。
+
+    上传的原始数据表、正式输入/输出文件与已保存流程全部保留，并在受影响会话记录清理状态供 AI 感知。
+    """
+    conv = get_conversation(db, user, conversation_id)
+    sources, source_by_id, resource_runs = _intermediate_scope(db, conv)
+    if any(jobs.running(source.id) for source in sources) or any(jobs.running(f"run:{run.id}") for run in resource_runs):
+        raise Conflict("当前有任务正在运行，请等待完成或停止后再清理中间数据")
+
+    workspace_targets: list[tuple[str, list[str]]] = []
+    workspace_table_count = 0
+    removed_names: list[str] = []
+    for source in sources:
+        computed = [t.name for t in conversation_workspaces.existing_tables(source.id) if t.source == "computed"]
+        if computed:
+            workspace_targets.append((source.id, computed))
+            workspace_table_count += len(computed)
+            removed_names.extend(computed)
+
+    run_targets: list[str] = []
+    run_table_count = 0
+    for run in resource_runs:
+        computed = [t.name for t in run_service.run_workspaces.existing_tables(run.id) if t.source == "computed"]
+        if computed:
+            run_targets.append(run.id)
+            run_table_count += len(computed)
+            removed_names.extend(computed)
+
+    snapshot_count = 0
+    snapshot_labels: list[str] = []
+    messages = list(db.scalars(
+        select(Message)
+        .where(Message.conversation_id.in_(source_by_id), Message.role == "assistant")
+        .order_by(Message.created_at, Message.id)
+    ))
+    for msg in messages:
+        events = msg.events or []
+        changed = False
+        updated_events = []
+        for event in events:
+            if _is_ephemeral_table_event(event) and not event.get("cleared"):
+                table = event.get("table") or {}
+                label = str(table.get("label") or "").strip()
+                if label:
+                    snapshot_labels.append(label)
+                updated_events.append({**event, "cleared": True})
+                snapshot_count += 1
+                changed = True
+            else:
+                updated_events.append(event)
+        if changed:
+            msg.events = updated_events
+
+    total = workspace_table_count + run_table_count + snapshot_count
+    unique_names = list(dict.fromkeys(removed_names))
+    if total > 0:
+        _record_workspace_cleanup(
+            db,
+            sources,
+            action="clear_all",
+            table_names=unique_names,
+            snapshot_count=snapshot_count,
+        )
+        db.flush()
+
+        def _apply_cleanup() -> None:
+            for source_id, names in workspace_targets:
+                ws = conversation_workspaces.get(source_id)
+                for table_name in names:
+                    ws.drop(table_name)
+            for run_id in run_targets:
+                run_service.run_workspaces.delete(run_id)
+
+        file_service.defer_after_commit(db, _apply_cleanup)
+
+    return {
+        "tables": workspace_table_count,
+        "run_tables": run_table_count,
+        "snapshots": snapshot_count,
+        "total": total,
+        "table_names": unique_names,
+        "snapshot_labels": list(dict.fromkeys(snapshot_labels)),
+    }
 
 
 def update_conversation(db: Session, conv: Conversation, user: User, data: dict[str, Any]) -> Conversation:

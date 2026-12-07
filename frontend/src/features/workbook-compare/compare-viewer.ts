@@ -5,6 +5,7 @@ import { createUniver, LocaleType, type IWorkbookData } from '@univerjs/presets'
 import '@univerjs/preset-sheets-core/lib/index.css'
 
 import { autoFitSheetRows, createRenderedGate, prepareFormulaWaiter } from '@/features/workbook-preview/autoFitRows'
+import { rowsToRanges } from '@/features/workbook-preview/sheetTools'
 
 export interface ScrollSyncState {
   sheetViewStartRow: number
@@ -18,16 +19,28 @@ export interface CellPos {
   col: number
 }
 
+export interface RowHeightChange {
+  row: number
+  height: number
+}
+
 export interface CompareViewer {
   show(snapshot: IWorkbookData, options?: { preserveScroll?: boolean }): Promise<void>
   getScrollState(): ScrollSyncState | null
   setScrollState(state: ScrollSyncState): void
+  /** 读取当前工作表指定单行的真实渲染行高 */
+  getRowHeight(row: number): number
+  /** 读取当前工作表前 rowCount 行的真实渲染行高（含 autoFit 后的自动行高） */
+  getRowHeights(rowCount: number): number[]
+  /** 批量强制统一指定行的行高（绕过只读拦截，关闭自动行高并写入一致高度，保证左右像素级对齐） */
+  syncRowHeights(rowHeights: Record<number, number>): void
   setZoom(ratio: number): void
   getZoom(): number
   focusCell(row: number, col: number, scroll?: boolean): void
   onScroll(handler: (state: ScrollSyncState) => void): () => void
   onSelection(handler: (pos: CellPos) => void): () => void
   onZoom(handler: (ratio: number) => void): () => void
+  onRowHeightChange(handler: (changes: RowHeightChange[]) => void): () => void
   dispose(): void
 }
 
@@ -61,6 +74,7 @@ export function createCompareViewer(container: HTMLElement): CompareViewer {
   let suppressScroll = false
   let suppressSelection = false
   let suppressZoom = false
+  let suppressRowHeight = false
   let scrollReleaseTimer: ReturnType<typeof setTimeout> | undefined
   let selectionReleaseTimer: ReturnType<typeof setTimeout> | undefined
   let zoomReleaseTimer: ReturnType<typeof setTimeout> | undefined
@@ -68,6 +82,7 @@ export function createCompareViewer(container: HTMLElement): CompareViewer {
   const scrollListeners = new Set<(state: ScrollSyncState) => void>()
   const selectionListeners = new Set<(pos: CellPos) => void>()
   const zoomListeners = new Set<(ratio: number) => void>()
+  const rowHeightListeners = new Set<(changes: RowHeightChange[]) => void>()
 
   function readScrollState(): ScrollSyncState | null {
     const workbook = univerAPI.getActiveWorkbook()
@@ -105,6 +120,86 @@ export function createCompareViewer(container: HTMLElement): CompareViewer {
       for (const fn of zoomListeners) fn(ratio)
     }
   })
+
+  // 大表滚动时 Univer 会分批延迟触发 SetWorksheetRowAutoHeightMutation；实时捕获并同步给对侧保持行高一致
+  const cmdSub = univerAPI.addEvent(univerAPI.Event.CommandExecuted, (event) => {
+    if (suppressRowHeight || !rowHeightListeners.size) return
+    if (event.id !== 'sheet.mutation.set-worksheet-row-auto-height') return
+    const params = event.params as {
+      unitId?: string
+      subUnitId?: string
+      rowsAutoHeightInfo?: Array<{ row?: number; autoHeight?: number }>
+    } | undefined
+    if (!params || params.unitId !== currentUnitId || params.subUnitId !== currentSheetId) return
+    const list = params.rowsAutoHeightInfo
+    if (!Array.isArray(list) || !list.length) return
+    const sheet = univerAPI.getActiveWorkbook()?.getActiveSheet()
+    const changes: RowHeightChange[] = []
+    for (const item of list) {
+      if (typeof item.row !== 'number' || !Number.isInteger(item.row) || item.row < 0) continue
+      const measured = sheet ? sheet.getRowHeight(item.row) : (item.autoHeight ?? 20)
+      const h = typeof item.autoHeight === 'number' && Number.isFinite(item.autoHeight)
+        ? Math.max(measured, item.autoHeight)
+        : measured
+      if (Number.isFinite(h) && h > 0) changes.push({ row: item.row, height: h })
+    }
+    if (!changes.length) return
+    for (const fn of rowHeightListeners) fn(changes)
+  })
+
+  function getRowHeight(row: number): number {
+    const sheet = univerAPI.getActiveWorkbook()?.getActiveSheet()
+    if (!sheet || row < 0 || row >= sheet.getMaxRows()) return 20
+    return sheet.getRowHeight(row)
+  }
+
+  function getRowHeights(rowCount: number): number[] {
+    const sheet = univerAPI.getActiveWorkbook()?.getActiveSheet()
+    if (!sheet || rowCount <= 0) return []
+    const limit = Math.min(rowCount, sheet.getMaxRows())
+    const heights = new Array<number>(limit)
+    for (let r = 0; r < limit; r++) {
+      heights[r] = sheet.getRowHeight(r)
+    }
+    return heights
+  }
+
+  function syncRowHeights(rowHeights: Record<number, number>) {
+    const sheet = univerAPI.getActiveWorkbook()?.getActiveSheet()
+    if (!sheet || !currentUnitId || !currentSheetId) return
+    const maxRows = sheet.getMaxRows()
+    const changedRows: number[] = []
+    const sanitized: Record<number, number> = {}
+
+    for (const [k, rawH] of Object.entries(rowHeights)) {
+      const r = Number(k)
+      if (!Number.isInteger(r) || r < 0 || r >= maxRows || !Number.isFinite(rawH)) continue
+      changedRows.push(r)
+      sanitized[r] = Math.max(16, Math.round(rawH))
+    }
+    if (!changedRows.length) return
+
+    const ranges = rowsToRanges(changedRows, sheet.getMaxColumns())
+    if (!ranges.length) return
+    // 两栏同步关闭这些行的 auto-height（ia=0）并写入相同的行高，防止缩放或重绘时再次产生高度差
+    suppressRowHeight = true
+    try {
+      univerAPI.syncExecuteCommand('sheet.mutation.set-worksheet-row-is-auto-height', {
+        unitId: currentUnitId,
+        subUnitId: currentSheetId,
+        ranges,
+        autoHeightInfo: 0,
+      })
+      univerAPI.syncExecuteCommand('sheet.mutation.set-worksheet-row-height', {
+        unitId: currentUnitId,
+        subUnitId: currentSheetId,
+        ranges,
+        rowHeight: sanitized,
+      })
+    } finally {
+      suppressRowHeight = false
+    }
+  }
 
   function setZoom(ratio: number) {
     const sheet = univerAPI.getActiveWorkbook()?.getActiveSheet()
@@ -213,6 +308,9 @@ export function createCompareViewer(container: HTMLElement): CompareViewer {
     },
     getScrollState: readScrollState,
     setScrollState,
+    getRowHeight,
+    getRowHeights,
+    syncRowHeights,
     setZoom,
     getZoom,
     focusCell,
@@ -228,6 +326,10 @@ export function createCompareViewer(container: HTMLElement): CompareViewer {
       zoomListeners.add(handler)
       return () => zoomListeners.delete(handler)
     },
+    onRowHeightChange(handler) {
+      rowHeightListeners.add(handler)
+      return () => rowHeightListeners.delete(handler)
+    },
     dispose() {
       disposed = true
       renderedGate.dispose()
@@ -237,9 +339,11 @@ export function createCompareViewer(container: HTMLElement): CompareViewer {
       scrollListeners.clear()
       selectionListeners.clear()
       zoomListeners.clear()
+      rowHeightListeners.clear()
       scrollSub.dispose()
       selectionSub.dispose()
       zoomSub.dispose()
+      cmdSub.dispose()
       univer.dispose()
     },
   }
