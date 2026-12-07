@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /** Unified original-file preview. Images bypass the workbook parser. */
+import type { IRange } from '@univerjs/core'
 import { ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Download, GitCompareArrows, Sheet, Image, LoaderCircle, Maximize2, Minimize2, RotateCw, X } from '@lucide/vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { fileApi } from '@/api'
@@ -11,7 +12,18 @@ import DataTable from '@/components/common/DataTable.vue'
 import { isImageFile } from '@/composables/attachmentFiles'
 
 import type { SheetMeta } from './excel'
+import {
+  buildDataPageIndex,
+  buildSheetIndex,
+  evaluateFilters,
+  getColumnOptions,
+  searchCells,
+  summarizeSelection,
+  type ColumnFilter,
+  type SheetIndex,
+} from './sheetTools'
 import type { WorkbookViewer } from './viewer'
+import WorkbookToolbar from './WorkbookToolbar.vue'
 import { openInWorker, type PreviewSession } from './worker-client'
 import ZoomControl from './ZoomControl.vue'
 
@@ -68,8 +80,167 @@ const hasNextPage = computed(() => legacyPage.value?.has_more ?? (legacyOffset.v
 let controller: AbortController | null = null
 let viewer: WorkbookViewer | null = null
 let zoomUnsub: (() => void) | null = null
+let selectionUnsub: (() => void) | null = null
 let session: PreviewSession | null = null
 const zoom = ref(1)
+const toolbarRef = ref<InstanceType<typeof WorkbookToolbar> | null>(null)
+const dataTableWrap = ref<HTMLElement | null>(null)
+const sheetIndex = shallowRef<SheetIndex | null>(null)
+const headerRow = ref(0)
+const columnFilters = ref<ColumnFilter[]>([])
+const searchQuery = ref('')
+const caseSensitive = ref(false)
+const exactMatch = ref(false)
+const filterSearchRows = ref(false)
+const activeMatchIndex = ref(-1)
+const frozenRows = ref(0)
+const showGridlines = ref(true)
+const selectedRanges = ref<IRange[]>([])
+const preferredColumn = ref<number | null>(null)
+
+const toolbarColumns = computed(() => (sheetIndex.value ? getColumnOptions(sheetIndex.value, headerRow.value) : []))
+const filterEvaluation = computed(() =>
+  sheetIndex.value
+    ? evaluateFilters(sheetIndex.value, headerRow.value, columnFilters.value, {
+      query: searchQuery.value,
+      caseSensitive: caseSensitive.value,
+      exactMatch: exactMatch.value,
+      filterRows: filterSearchRows.value,
+    })
+    : { hiddenRows: new Set<number>(), totalDataRows: 0, visibleDataRows: 0, hasActiveFilter: false },
+)
+const searchResult = computed(() =>
+  sheetIndex.value
+    ? searchCells(
+      sheetIndex.value,
+      { query: searchQuery.value, caseSensitive: caseSensitive.value, exactMatch: exactMatch.value },
+      filterEvaluation.value.hiddenRows,
+    )
+    : { matches: [], truncated: false },
+)
+const selectionSummary = computed(() =>
+  sheetIndex.value && !dataMode.value
+    ? summarizeSelection(sheetIndex.value, selectedRanges.value, filterEvaluation.value.hiddenRows)
+    : null,
+)
+const filteredLegacyData = computed(() => {
+  const page = legacyPage.value
+  if (!page) return { rows: [] as unknown[][], indices: [] as number[] }
+  const hidden = filterEvaluation.value.hiddenRows
+  if (!hidden.size) {
+    return { rows: page.rows, indices: page.rows.map((_, i) => i) }
+  }
+  const rows: unknown[][] = []
+  const indices: number[] = []
+  for (let i = 0; i < page.rows.length; i++) {
+    if (!hidden.has(i)) {
+      rows.push(page.rows[i]!)
+      indices.push(i)
+    }
+  }
+  return { rows, indices }
+})
+const legacyHighlightCells = computed(() => {
+  if (!dataMode.value || !searchResult.value.matches.length) return undefined
+  return new Set(searchResult.value.matches.map((m) => `${m.row}:${m.col}`))
+})
+const legacyActiveCell = computed(() => {
+  if (!dataMode.value || activeMatchIndex.value < 0) return null
+  const hit = searchResult.value.matches[activeMatchIndex.value]
+  return hit ? { row: hit.row, col: hit.col } : null
+})
+
+function resetSheetTools(nextIndex: SheetIndex | null, keepSearch = false) {
+  sheetIndex.value = nextIndex
+  headerRow.value = nextIndex ? nextIndex.defaultHeaderRow : 0
+  columnFilters.value = []
+  selectedRanges.value = []
+  preferredColumn.value = null
+  if (!keepSearch) {
+    searchQuery.value = ''
+    filterSearchRows.value = false
+  }
+  activeMatchIndex.value = -1
+}
+
+function focusActiveMatch() {
+  const hit = activeMatchIndex.value >= 0 ? searchResult.value.matches[activeMatchIndex.value] : null
+  if (!hit) return
+  if (dataMode.value) {
+    void nextTick(() => {
+      dataTableWrap.value?.querySelector<HTMLElement>(`tr[data-row="${hit.row}"]`)?.scrollIntoView({ block: 'nearest' })
+    })
+  } else {
+    viewer?.focusCell(hit.row, hit.col, true)
+  }
+}
+
+function stepMatch(delta: number) {
+  const len = searchResult.value.matches.length
+  if (!len) return
+  if (activeMatchIndex.value < 0) {
+    activeMatchIndex.value = delta >= 0 ? 0 : len - 1
+  } else {
+    activeMatchIndex.value = (activeMatchIndex.value + delta + len) % len
+  }
+  focusActiveMatch()
+}
+
+function toggleFreezeHeader() {
+  if (!viewer) return
+  const nextRows = frozenRows.value > 0 ? 0 : Math.max(1, headerRow.value + 1)
+  viewer.setFrozenRows(nextRows)
+  frozenRows.value = viewer.getFrozenRows()
+}
+
+function toggleGridlines() {
+  if (!viewer) return
+  const next = !showGridlines.value
+  viewer.setShowGridlines(next)
+  showGridlines.value = next
+}
+
+function jumpTop() {
+  viewer?.focusCell(0, 0, true)
+}
+
+function clearAllFilters() {
+  columnFilters.value = []
+  filterSearchRows.value = false
+}
+
+watch(
+  () => filterEvaluation.value.hiddenRows,
+  (hidden) => {
+    if (!dataMode.value && viewer) {
+      viewer.applyHiddenRows(hidden)
+    }
+  },
+)
+
+watch(
+  () => searchResult.value.matches,
+  (matches) => {
+    if (!matches.length) {
+      activeMatchIndex.value = -1
+      return
+    }
+    activeMatchIndex.value = 0
+    if (searchQuery.value.trim()) {
+      focusActiveMatch()
+    }
+  },
+)
+
+watch(headerRow, () => {
+  // 切换表头行时自动清除已失效的列筛选，避免旧候选值与新表头错位
+  if (columnFilters.value.length) columnFilters.value = []
+  if (!dataMode.value && viewer && frozenRows.value > 0) {
+    const nextRows = Math.max(1, headerRow.value + 1)
+    viewer.setFrozenRows(nextRows)
+    frozenRows.value = viewer.getFrozenRows()
+  }
+})
 let sheetRequest = 0
 let baseWarnings: string[] = []
 const sheetWarnings = new Map<number, string[]>()
@@ -108,6 +279,7 @@ async function loadLegacy(offset = 0) {
     legacySheets.value = page.sheets
     legacySheet.value = page.sheet
     legacyOffset.value = offset
+    resetSheetTools(buildDataPageIndex(page.columns, page.rows), true)
     const pageWarnings = 'warnings' in page && Array.isArray(page.warnings) ? page.warnings : []
     warnings.value = [...new Set([...dataPreviewWarnings(), ...pageWarnings])]
     phase.value = 'ready'
@@ -125,9 +297,14 @@ async function load(preferData = false) {
   const signal = controller.signal
   zoomUnsub?.()
   zoomUnsub = null
+  selectionUnsub?.()
+  selectionUnsub = null
   viewer?.dispose()
   viewer = null
   zoom.value = 1
+  frozenRows.value = 0
+  showGridlines.value = true
+  resetSheetTools(null)
   session?.dispose()
   session = null
   sheets.value = []
@@ -191,6 +368,10 @@ async function load(preferData = false) {
     zoomUnsub = viewer.onZoom((ratio) => {
       zoom.value = ratio
     })
+    selectionUnsub = viewer.onSelection((ranges) => {
+      selectedRanges.value = ranges
+      preferredColumn.value = ranges[0]?.startColumn ?? null
+    })
     // 第一张表读不出来（比如超出完整样式的范围）就整体退到分页预览；其余表单独提示，不影响别的表
     await openSheet(opened.active, true)
     if (signal.aborted || id !== loadId) return
@@ -200,8 +381,11 @@ async function load(preferData = false) {
     if (canFallBack && supportsDataPreview.value) {
       zoomUnsub?.()
       zoomUnsub = null
+      selectionUnsub?.()
+      selectionUnsub = null
       viewer?.dispose()
       viewer = null
+      resetSheetTools(null)
       host.value?.replaceChildren()
       dataMode.value = true
       phase.value = 'parse'
@@ -227,6 +411,12 @@ async function openSheet(index: number, first = false) {
     await shown.show(parsed.workbook)
     if (request !== sheetRequest || id !== loadId) return
     zoom.value = shown.getZoom()
+    frozenRows.value = shown.getFrozenRows()
+    showGridlines.value = shown.getShowGridlines()
+    resetSheetTools(buildSheetIndex(parsed.workbook), true)
+    if (filterEvaluation.value.hiddenRows.size) {
+      shown.applyHiddenRows(filterEvaluation.value.hiddenRows)
+    }
     sheetWarnings.set(index, parsed.warnings)
     warnings.value = [...new Set([...baseWarnings, ...[...sheetWarnings.values()].flat()])]
     const color = Object.values(parsed.workbook.sheets)[0]?.tabColor
@@ -274,7 +464,14 @@ function onTabKey(event: KeyboardEvent, position: number) {
 }
 
 function onKey(event: KeyboardEvent) {
+  if (!image.value && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    toolbarRef.value?.focusSearch()
+    return
+  }
   if (event.key === 'Escape') {
+    if (toolbarRef.value?.isPopoverOpen() || toolbarRef.value?.isSearchFocused()) return
     event.preventDefault()
     event.stopImmediatePropagation()
     emit('close')
@@ -309,6 +506,8 @@ onBeforeUnmount(() => {
   controller?.abort()
   zoomUnsub?.()
   zoomUnsub = null
+  selectionUnsub?.()
+  selectionUnsub = null
   session?.dispose()
   viewer?.dispose()
   if (localImageUrl) URL.revokeObjectURL(localImageUrl)
@@ -354,13 +553,72 @@ onBeforeUnmount(() => {
             <label for="legacy-sheet">工作表</label><select id="legacy-sheet" v-model="legacySheet" class="field w-auto py-1" :disabled="legacyBusy" @change="loadLegacy()"><option v-for="name in legacySheets" :key="name" :value="name">{{ name }}</option></select>
             <span>{{ legacyPage.total_exact === false ? '按页读取' : `${legacyPage.total} 行` }} × {{ legacyPage.columns.length }} 列</span><LoaderCircle v-if="legacyBusy" class="size-3.5 animate-spin" />
           </div>
-          <div class="min-h-0 flex-1 overflow-auto px-4 py-3"><DataTable :columns="legacyPage.columns" :rows="legacyPage.rows" :offset="legacyOffset" max-height="100%" /></div>
+          <WorkbookToolbar
+            ref="toolbarRef"
+            :index="sheetIndex"
+            :columns="toolbarColumns"
+            :header-row="headerRow"
+            v-model:filters="columnFilters"
+            v-model:search-query="searchQuery"
+            v-model:case-sensitive="caseSensitive"
+            v-model:exact-match="exactMatch"
+            v-model:filter-search-rows="filterSearchRows"
+            :matches="searchResult.matches"
+            :matches-truncated="searchResult.truncated"
+            :active-match-index="activeMatchIndex"
+            :total-data-rows="filterEvaluation.totalDataRows"
+            :visible-data-rows="filterEvaluation.visibleDataRows"
+            :has-active-filter="filterEvaluation.hasActiveFilter"
+            :view-tools="false"
+            :disabled="legacyBusy"
+            @step-match="stepMatch"
+            @clear-all="clearAllFilters"
+          />
+          <div ref="dataTableWrap" class="min-h-0 flex-1 overflow-auto px-4 py-3">
+            <DataTable
+              :columns="legacyPage.columns"
+              :rows="filteredLegacyData.rows"
+              :row-indices="filteredLegacyData.indices"
+              :highlight-cells="legacyHighlightCells"
+              :active-cell="legacyActiveCell"
+              :offset="legacyOffset"
+              max-height="100%"
+            />
+          </div>
           <footer class="flex shrink-0 items-center justify-between border-t border-line px-4 py-2 text-xs text-mute">
             <span>{{ legacyPage.rows.length ? `${legacyOffset + 1}–${legacyOffset + legacyPage.rows.length}` : '0' }}{{ legacyPage.total_exact === false ? ' 行 · 总行数按需确认' : ` / ${legacyPage.total} 行` }}</span>
             <div class="flex gap-2"><button type="button" class="btn-line py-1" :disabled="!legacyOffset || legacyBusy" @click="loadLegacy(legacyOffset - 100)"><ChevronLeft class="size-4" />上一页</button><button type="button" class="btn-line py-1" :disabled="!hasNextPage || legacyBusy" @click="loadLegacy(legacyOffset + 100)">下一页<ChevronRight class="size-4" /></button></div>
           </footer>
         </template>
         <div v-else class="flex min-h-0 flex-1 flex-col">
+          <WorkbookToolbar
+            v-if="phase === 'ready' && !sheetError && sheetIndex"
+            ref="toolbarRef"
+            :index="sheetIndex"
+            :columns="toolbarColumns"
+            v-model:header-row="headerRow"
+            v-model:filters="columnFilters"
+            v-model:search-query="searchQuery"
+            v-model:case-sensitive="caseSensitive"
+            v-model:exact-match="exactMatch"
+            v-model:filter-search-rows="filterSearchRows"
+            :matches="searchResult.matches"
+            :matches-truncated="searchResult.truncated"
+            :active-match-index="activeMatchIndex"
+            :total-data-rows="filterEvaluation.totalDataRows"
+            :visible-data-rows="filterEvaluation.visibleDataRows"
+            :has-active-filter="filterEvaluation.hasActiveFilter"
+            :preferred-column="preferredColumn"
+            :frozen-rows="frozenRows"
+            :show-gridlines="showGridlines"
+            :selection-summary="selectionSummary"
+            :disabled="sheetBusy"
+            @step-match="stepMatch"
+            @toggle-freeze="toggleFreezeHeader"
+            @toggle-gridlines="toggleGridlines"
+            @jump-top="jumpTop"
+            @clear-all="clearAllFilters"
+          />
           <div class="relative min-h-0 flex-1">
             <div ref="host" class="absolute inset-0" data-testid="workbook-canvas" />
             <div v-if="phase !== 'ready'" class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-white" role="status"><LoaderCircle class="size-7 animate-spin text-mute" /><span class="text-sm text-mute">{{ busyText }}</span></div>

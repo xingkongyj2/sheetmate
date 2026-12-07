@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 详情面板「脱敏」：当前会话的脱敏情况（只读）。哪些文件、哪些列、怎么处理、每次发送前检查的结果，都写清楚。 */
-import { ChevronRight, Folder, FolderOpen, RefreshCw, Search, ShieldAlert, ShieldCheck, ShieldOff } from '@lucide/vue'
+import { ChevronRight, Folder, FolderOpen, RefreshCw, Search, ShieldAlert, ShieldCheck, ShieldOff, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { conversationApi } from '@/api'
@@ -181,10 +181,34 @@ function filteredOutputPrivacyFiles(files: NonNullable<PrivacyOverview['files']>
                 <ChevronRight class="size-4 shrink-0 text-faint transition-transform" :class="{ 'rotate-90 text-ink': outputPrivacyOpen }" aria-hidden="true" />
               </button>
               <div v-if="outputPrivacyOpen" class="space-y-2 border-t border-line bg-paper/35 p-2.5">
-                <div v-if="group.files.length > 6" class="relative">
-                  <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint" aria-hidden="true" />
-                  <input v-model="outputPrivacyQuery" type="text" class="input input-sm w-full rounded-lg pl-8 text-xs" placeholder="按文件名筛选…" aria-label="筛选输出脱敏文件" />
-                </div>
+                <label
+                  v-if="group.files.length > OUTPUT_FOLDER_THRESHOLD"
+                  class="group/search flex h-8 w-full cursor-text items-center gap-2 rounded-lg border border-line/90 bg-white px-2.5 transition hover:border-ink/20 focus-within:border-ink/35 focus-within:shadow-[0_0_0_3px_rgb(11_11_12/0.045)]"
+                >
+                  <Search class="size-3.5 shrink-0 text-faint transition-colors group-focus-within/search:text-ink/70" aria-hidden="true" />
+                  <input
+                    v-model="outputPrivacyQuery"
+                    type="text"
+                    class="min-w-0 flex-1 bg-transparent text-xs text-ink outline-none placeholder:text-faint"
+                    :placeholder="`搜索 ${group.files.length} 个文件…`"
+                    aria-label="筛选输出脱敏文件"
+                    @keydown.esc.stop="outputPrivacyQuery = ''"
+                  />
+                  <span
+                    v-if="outputPrivacyQuery.trim()"
+                    class="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-none tabular-nums"
+                    :class="filteredOutputPrivacyFiles(group.files).length ? 'bg-black/[0.05] text-mute' : 'bg-error/10 text-error'"
+                  >{{ filteredOutputPrivacyFiles(group.files).length }}/{{ group.files.length }}</span>
+                  <button
+                    v-if="outputPrivacyQuery"
+                    type="button"
+                    class="flex size-5 shrink-0 items-center justify-center rounded-md text-faint transition hover:bg-black/[0.06] hover:text-ink"
+                    aria-label="清空筛选"
+                    @click.prevent="outputPrivacyQuery = ''"
+                  >
+                    <X class="size-3" />
+                  </button>
+                </label>
                 <div class="max-h-72 overflow-y-auto">
                   <PrivacyFiles :files="filteredOutputPrivacyFiles(group.files)" />
                 </div>

@@ -9,7 +9,9 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ChevronUp,
   CircleAlert,
   FileCheck2,
   LoaderCircle,
@@ -33,12 +35,18 @@ import type { CellDiffEntry, CompareSource, DiffOptions, SheetDiffResult, SheetP
 import { isSameCompareSource } from './url'
 import { createCompareWorker, type CompareSide, type CompareWorkerClient } from './worker-client'
 
-const DEFAULT_DIFF_OPTIONS: DiffOptions = {
-  alignMode: 'smart',
-  onlyDiffRows: false,
-  showFormulas: false,
+// ---- 比对选项（支持切换智能行对齐/坐标对齐、仅看差异、显示公式） ----
+const alignMode = ref<DiffOptions['alignMode']>('smart')
+const onlyDiffRows = ref(false)
+const showFormulas = ref(false)
+const activeDiffIndex = ref(-1)
+
+const currentDiffOptions = computed<DiffOptions>(() => ({
+  alignMode: alignMode.value,
+  onlyDiffRows: onlyDiffRows.value,
+  showFormulas: showFormulas.value,
   preserveStyles: true,
-}
+}))
 
 const props = defineProps<{
   initialLeft: CompareSource | null
@@ -178,8 +186,9 @@ async function ensureLeftViewer(): Promise<CompareViewer | null> {
     })
     leftSelUnsub = leftViewer.onSelection((pos: CellPos) => {
       if (!hasBothFiles.value) return
-      rightViewer?.focusCell(pos.row, pos.col, false)
-      handleSelectionChange(pos)
+      const hit = handleSelectionChange('left', pos)
+      const targetCol = hit?.rightCol ?? pos.col
+      rightViewer?.focusCell(pos.row, targetCol, false)
     })
     leftZoomUnsub = leftViewer.onZoom((ratio: number) => {
       zoom.value = ratio
@@ -201,8 +210,9 @@ async function ensureRightViewer(): Promise<CompareViewer | null> {
     })
     rightSelUnsub = rightViewer.onSelection((pos: CellPos) => {
       if (!hasBothFiles.value) return
-      leftViewer?.focusCell(pos.row, pos.col, false)
-      handleSelectionChange(pos)
+      const hit = handleSelectionChange('right', pos)
+      const targetCol = hit?.leftCol ?? pos.col
+      leftViewer?.focusCell(pos.row, targetCol, false)
     })
     rightZoomUnsub = rightViewer.onZoom((ratio: number) => {
       zoom.value = ratio
@@ -239,9 +249,54 @@ function onTabsWheel(event: WheelEvent) {
   }
 }
 
-function handleSelectionChange(pos: CellPos) {
-  const key = `${pos.row}:${pos.col}`
-  selectedDiff.value = diffResult.value?.cellDiffMap[key] ?? null
+function handleSelectionChange(side: CompareSide, pos: CellPos): CellDiffEntry | null {
+  const prefix = side === 'left' ? 'L' : 'R'
+  const hit = diffResult.value?.cellDiffMap[`${prefix}:${pos.row}:${pos.col}`]
+    ?? diffResult.value?.cellDiffMap[`${pos.row}:${pos.col}`]
+    ?? null
+  selectedDiff.value = hit
+  if (hit && diffResult.value) {
+    const idx = diffResult.value.diffs.findIndex((d) => d.id === hit.id)
+    if (idx >= 0) activeDiffIndex.value = idx
+  }
+  return hit
+}
+
+function jumpToDiff(index: number) {
+  const list = diffResult.value?.diffs ?? []
+  if (!list.length) return
+  const safeIdx = ((index % list.length) + list.length) % list.length
+  activeDiffIndex.value = safeIdx
+  const entry = list[safeIdx]!
+  selectedDiff.value = entry
+  leftViewer?.focusCell(entry.displayRow, entry.leftCol ?? entry.col, true)
+  rightViewer?.focusCell(entry.displayRow, entry.rightCol ?? entry.col, true)
+}
+
+function stepDiff(delta: number) {
+  const list = diffResult.value?.diffs ?? []
+  if (!list.length) return
+  if (activeDiffIndex.value < 0) {
+    jumpToDiff(delta >= 0 ? 0 : list.length - 1)
+  } else {
+    jumpToDiff(activeDiffIndex.value + delta)
+  }
+}
+
+function setAlignMode(mode: DiffOptions['alignMode']) {
+  if (alignMode.value === mode) return
+  alignMode.value = mode
+  if (hasBothFiles.value) void runDiffForCurrentSheet()
+}
+
+function toggleOnlyDiffRows() {
+  onlyDiffRows.value = !onlyDiffRows.value
+  if (hasBothFiles.value) void runDiffForCurrentSheet()
+}
+
+function toggleShowFormulas() {
+  showFormulas.value = !showFormulas.value
+  if (hasBothFiles.value) void runDiffForCurrentSheet()
 }
 
 async function loadConversationFiles(convId: string) {
@@ -420,12 +475,13 @@ async function runDiffForCurrentSheet() {
   diffBusy.value = true
   diffError.value = ''
   selectedDiff.value = null
+  activeDiffIndex.value = -1
 
   try {
     const { result } = await ensureWorker().diffSheet(
       pair.leftIndex,
       pair.rightIndex,
-      DEFAULT_DIFF_OPTIONS,
+      currentDiffOptions.value,
       pair.name,
     )
     if (req !== diffRequestSeq) return
@@ -721,6 +777,86 @@ onBeforeUnmount(() => {
       <CircleAlert class="size-3.5 shrink-0" />
       <span class="min-w-0 truncate" :title="inlineError">{{ inlineError }}</span>
       <button type="button" class="shrink-0 font-medium underline-offset-2 hover:underline" @click="dismissInlineError">知道了</button>
+    </div>
+
+    <!-- 比对摘要、差异跳转与对齐选项工具条 -->
+    <div v-if="hasBothFiles && diffResult" class="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line bg-[#fafaf9] px-3 py-1.5 text-xs sm:px-4">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span v-if="diffResult.stats.total === 0" class="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-700">
+          <CheckCircle2 class="size-3.5" />两表内容完全一致
+        </span>
+        <template v-else>
+          <span v-if="diffResult.stats.added > 0" class="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-emerald-700">新增 +{{ diffResult.stats.added }}</span>
+          <span v-if="diffResult.stats.deleted > 0" class="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-rose-700">删除 -{{ diffResult.stats.deleted }}</span>
+          <span v-if="diffResult.stats.modified > 0" class="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-amber-800">修改 {{ diffResult.stats.modified }}</span>
+          <span v-if="diffResult.stats.formula > 0" class="rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-blue-700">公式 {{ diffResult.stats.formula }}</span>
+        </template>
+      </div>
+
+      <!-- 上一处 / 下一处差异跳转 -->
+      <div v-if="diffResult.diffs.length" class="flex items-center gap-1">
+        <div class="flex items-center overflow-hidden rounded-lg border border-line bg-white">
+          <button type="button" class="cmp-step-btn" title="上一处差异" aria-label="上一处差异" @click="stepDiff(-1)">
+            <ChevronUp class="size-3.5" />
+          </button>
+          <span class="px-1.5 font-mono text-[11px] tabular-nums text-mute">
+            {{ activeDiffIndex >= 0 ? activeDiffIndex + 1 : 0 }}/{{ diffResult.diffs.length }}{{ diffResult.stats.truncated ? '+' : '' }}
+          </span>
+          <button type="button" class="cmp-step-btn border-l border-line" title="下一处差异" aria-label="下一处差异" @click="stepDiff(1)">
+            <ChevronDown class="size-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div class="ml-auto flex flex-wrap items-center gap-1.5">
+        <div class="inline-flex items-center rounded-lg border border-line bg-white p-0.5 text-[11.5px]" role="group" aria-label="行对齐方式">
+          <button
+            type="button"
+            class="rounded-md px-2 py-0.5 transition"
+            :class="alignMode === 'smart' ? 'bg-ink font-medium text-white' : 'text-mute hover:text-ink'"
+            title="自动识别表头、主键列与相同记录对齐，忽略新增列或序号重排干扰"
+            @click="setAlignMode('smart')"
+          >
+            智能对齐
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-2 py-0.5 transition"
+            :class="alignMode === 'coordinate' ? 'bg-ink font-medium text-white' : 'text-mute hover:text-ink'"
+            title="严格按第 1 行对第 1 行、同列号逐格比对"
+            @click="setAlignMode('coordinate')"
+          >
+            按坐标对齐
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="cmp-toggle-btn"
+          :class="{ 'is-active': onlyDiffRows }"
+          :aria-pressed="onlyDiffRows"
+          title="折叠未变化的连续行，仅显示差异及上下文"
+          @click="toggleOnlyDiffRows"
+        >
+          仅看差异
+        </button>
+        <button
+          type="button"
+          class="cmp-toggle-btn"
+          :class="{ 'is-active': showFormulas }"
+          :aria-pressed="showFormulas"
+          title="将公式单元格切换为公式原文展示"
+          @click="toggleShowFormulas"
+        >
+          显示公式
+        </button>
+      </div>
+    </div>
+
+    <!-- 比对提示（如列位移自动匹配、合并单元格展开、超大表降级等） -->
+    <div v-if="hasBothFiles && diffResult?.notices.length" class="flex shrink-0 items-center justify-center gap-1.5 border-b border-amber-100 bg-amber-50/80 px-4 py-1 text-[11.5px] text-amber-800">
+      <CircleAlert class="size-3.5 shrink-0" />
+      <span class="truncate" :title="diffResult.notices.join('；')">{{ diffResult.notices.join('；') }}</span>
     </div>
 
     <!-- 点中差异单元格时，轻展示一行改前/改后值与公式对照 -->
@@ -1084,5 +1220,41 @@ onBeforeUnmount(() => {
   color: #111111;
   font-weight: 500;
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 0 0 1px rgb(11 11 12 / 0.08);
+}
+
+.cmp-step-btn {
+  display: inline-flex;
+  height: 24px;
+  width: 24px;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-mute);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.cmp-step-btn:hover {
+  background: var(--color-paper);
+  color: var(--color-ink);
+}
+.cmp-toggle-btn {
+  display: inline-flex;
+  height: 26px;
+  align-items: center;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: #fff;
+  padding: 0 9px;
+  font-size: 11.5px;
+  color: var(--color-mute);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.cmp-toggle-btn:hover {
+  border-color: rgb(11 11 12 / 0.25);
+  background: var(--color-paper);
+  color: var(--color-ink);
+}
+.cmp-toggle-btn.is-active {
+  border-color: var(--color-ink);
+  background: var(--color-ink);
+  color: #fff;
 }
 </style>

@@ -124,26 +124,37 @@ async function remove(id: string, title: string) {
       </div>
       <div v-show="!state.customersClosed" class="mt-0.5 space-y-0.5">
         <div v-for="group in store.customerGroups" :key="group.customer.id">
-          <div class="group relative">
+          <div
+            class="group relative flex items-center rounded-xl transition-colors"
+            :class="route.name === 'customer' && route.params.id === group.customer.id ? 'sidebar-active' : 'hover:bg-black/[0.04]'"
+          >
+            <RouterLink
+              :to="{ name: 'customer', params: { id: group.customer.id } }"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="ml-2.5 flex size-[30px] shrink-0 items-center justify-center rounded-full transition-transform hover:scale-110 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ink/40"
+              :title="`在新标签页打开「${group.customer.name}」详情`"
+              :aria-label="`在新标签页打开客户「${group.customer.name}」详情`"
+            >
+              <Mascot :variant="group.customer.mascot" :size="30" :shadow="false" :track="false" :mood="state.expanded.has(group.customer.id) ? 'idle' : 'sleep'" />
+            </RouterLink>
             <button
               type="button"
-              class="flex w-full items-center gap-2.5 rounded-xl py-2 pl-2.5 pr-8 text-left transition-colors group-hover:pr-14 group-focus-within:pr-14"
-              :class="route.name === 'customer' && route.params.id === group.customer.id ? 'sidebar-active' : 'hover:bg-black/[0.04]'"
+              class="flex min-w-0 flex-1 items-center py-2 pl-2.5 pr-8 text-left group-hover:pr-14 group-focus-within:pr-14"
               :aria-expanded="state.expanded.has(group.customer.id)"
               @click="toggle(group.customer.id)"
             >
-              <span class="flex size-[30px] shrink-0 items-center justify-center">
-                <Mascot :variant="group.customer.mascot" :size="30" :shadow="false" :track="false" :mood="state.expanded.has(group.customer.id) ? 'idle' : 'sleep'" />
-              </span>
               <span class="min-w-0 flex-1 truncate text-sm font-medium text-ink">{{ group.customer.name }}</span>
             </button>
             <span class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs tabular-nums text-faint transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">{{ group.items.length }}</span>
             <div class="pointer-events-none absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
               <RouterLink
                 :to="{ name: 'customer', params: { id: group.customer.id } }"
+                target="_blank"
+                rel="noopener noreferrer"
                 class="rounded-md p-1 text-faint transition hover:bg-black/[0.05] hover:text-ink"
-                title="打开详情"
-                :aria-label="`打开客户详情 ${group.customer.name}`"
+                title="在新标签页打开详情"
+                :aria-label="`在新标签页打开客户详情 ${group.customer.name}`"
               >
                 <SquareArrowOutUpRight class="size-3.5" aria-hidden="true" />
               </RouterLink>

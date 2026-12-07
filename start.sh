@@ -74,7 +74,7 @@ free_port() {
     fi
     sleep 0.1
   done
-  echo "无法释放端口 $port，请检查进程权限。" >&2
+  echo "无法释放端口 ${port}，请检查进程权限。" >&2
   return 1
 }
 ports_ready=true
@@ -135,20 +135,20 @@ if [ -n "$configured_frontend_dist" ]; then
 fi
 
 if [ -n "$RESOLVED_FRONTEND_DIST" ]; then
-  echo "检测到已编译的前端静态文件（$RESOLVED_FRONTEND_DIST），直接使用静态文件启动（跳过前端编译）。"
+  echo "检测到已编译的前端静态文件（${RESOLVED_FRONTEND_DIST}），直接使用静态文件启动（跳过前端编译）。"
   export FRONTEND_DIST="$RESOLVED_FRONTEND_DIST"
 elif has_static_frontend "$DEFAULT_FRONTEND_DIST"; then
   if [ -n "$configured_frontend_dist" ]; then
-    echo "未在 FRONTEND_DIST（$configured_frontend_dist）找到已编译的前端静态文件，改用 $DEFAULT_FRONTEND_DIST 启动（跳过前端编译）。"
+    echo "未在 FRONTEND_DIST（${configured_frontend_dist}）找到已编译的前端静态文件，改用 ${DEFAULT_FRONTEND_DIST} 启动（跳过前端编译）。"
   else
-    echo "检测到已编译的前端静态文件（$DEFAULT_FRONTEND_DIST），直接使用静态文件启动（跳过前端编译）。"
+    echo "检测到已编译的前端静态文件（${DEFAULT_FRONTEND_DIST}），直接使用静态文件启动（跳过前端编译）。"
   fi
   export FRONTEND_DIST="$DEFAULT_FRONTEND_DIST"
 else
   if [ -n "$configured_frontend_dist" ]; then
-    echo "未在 FRONTEND_DIST（$configured_frontend_dist）或 frontend/dist 找到已编译的前端静态文件，开始自行编译前端…"
+    echo "未在 FRONTEND_DIST（${configured_frontend_dist}）或 frontend/dist 找到已编译的前端静态文件，开始自行编译前端…"
   else
-    echo "未找到已编译的前端静态文件（$DEFAULT_FRONTEND_DIST），开始自行编译前端…"
+    echo "未找到已编译的前端静态文件（${DEFAULT_FRONTEND_DIST}），开始自行编译前端…"
   fi
   command -v node >/dev/null 2>&1 || { echo "请先安装 Node.js 20+。" >&2; exit 1; }
   command -v npm >/dev/null 2>&1 || { echo "未找到 npm，请检查 Node.js 安装。" >&2; exit 1; }
@@ -158,7 +158,7 @@ else
   echo "构建前端…"
   npm run build
   if ! has_static_frontend "$DEFAULT_FRONTEND_DIST"; then
-    echo "前端构建完成，但未在 $DEFAULT_FRONTEND_DIST 找到有效的静态文件（index.html 和 assets/）。" >&2
+    echo "前端构建完成，但未在 ${DEFAULT_FRONTEND_DIST} 找到有效的静态文件（index.html 和 assets/）。" >&2
     exit 1
   fi
   export FRONTEND_DIST="$DEFAULT_FRONTEND_DIST"

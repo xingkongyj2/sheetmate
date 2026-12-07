@@ -45,8 +45,12 @@ export interface CellDiffEntry {
   kind: DiffKind
   /** 在比对展示快照中的 0-based 行号 */
   displayRow: number
-  /** 0-based 列号 */
+  /** 0-based 列号（右侧优先，供默认定位） */
   col: number
+  /** 改前原始 0-based 列号（列位移时可能与 col 不同） */
+  leftCol?: number | null
+  /** 改后原始 0-based 列号（列位移时可能与 col 不同） */
+  rightCol?: number | null
   /** 改前原始 0-based 行号；新增行为 null */
   leftRow: number | null
   /** 改后原始 0-based 行号；删除行为 null */

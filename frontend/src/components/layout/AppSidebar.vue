@@ -144,9 +144,11 @@ async function logout() {
       </RouterLink>
       <RouterLink
         :to="{ name: 'customers' }"
+        target="_blank"
+        rel="noopener noreferrer"
         class="nav-row"
         :class="[collapsed ? 'justify-center px-0' : 'px-3', route.name === 'customers' ? 'sidebar-active' : 'text-ink/80']"
-        title="客户库"
+        title="在新标签页打开客户库"
       >
         <span class="nav-icon"><CircleUserRound aria-hidden="true" /></span><span v-if="!collapsed">客户库</span>
         <span v-if="!collapsed && store.customers.length" class="ml-auto text-xs text-faint">{{ store.customers.length }}</span>

@@ -206,7 +206,18 @@ onBeforeUnmount(() => {
 <template>
   <div class="assistant-message group/message relative min-h-12">
     <div class="absolute right-full top-0 mr-4 size-12">
-      <Mascot :variant="mascot ?? 'blob'" :size="48" :mood="mood" :shadow="false" :track="false" />
+      <RouterLink
+        v-if="customerId"
+        :to="{ name: 'customer', params: { id: customerId } }"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="inline-flex size-12 items-center justify-center rounded-full transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40"
+        title="在新标签页打开客户详情"
+        aria-label="在新标签页打开客户详情"
+      >
+        <Mascot :variant="mascot ?? 'blob'" :size="48" :mood="mood" :shadow="false" :track="false" />
+      </RouterLink>
+      <Mascot v-else :variant="mascot ?? 'blob'" :size="48" :mood="mood" :shadow="false" :track="false" />
     </div>
     <!-- 用时压在首行文字上方，不占位，首行文字仍和头像中心对齐。 -->
     <p v-if="replyTime" class="pointer-events-none absolute left-0 top-0 text-[11px] leading-3 text-faint tabular-nums" data-testid="reply-timer">{{ replyTime }}</p>

@@ -186,9 +186,22 @@ async function send() {
 
       <div class="mt-[112px]">
         <div class="relative z-10">
-          <div class="pointer-events-none absolute bottom-full right-4 aspect-[33/20] w-[160px] max-w-[calc(100%-1rem)] overflow-hidden sm:right-8">
-            <Mascot :variant="customer?.mascot ?? 'blob'" :size="160" :mood="busy ? 'working' : 'idle'" :shadow="false" class="h-auto w-full" />
-          </div>
+          <RouterLink
+            :to="customer ? { name: 'customer', params: { id: customer.id } } : { name: 'customers' }"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="group/mascot absolute bottom-full right-4 aspect-[33/20] w-[160px] max-w-[calc(100%-1rem)] overflow-hidden rounded-t-3xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink/40 sm:right-8"
+            :title="customer ? `在新标签页打开「${customer.name}」详情` : '在新标签页打开客户库'"
+            :aria-label="customer ? `在新标签页打开客户「${customer.name}」详情` : '在新标签页打开客户库'"
+          >
+            <Mascot
+              :variant="customer?.mascot ?? 'blob'"
+              :size="160"
+              :mood="busy ? 'working' : 'idle'"
+              :shadow="false"
+              class="h-auto w-full transition-transform duration-200 ease-out motion-safe:group-hover/mascot:-translate-y-1"
+            />
+          </RouterLink>
           <ChatComposer
             v-if="ready"
             ref="composer"

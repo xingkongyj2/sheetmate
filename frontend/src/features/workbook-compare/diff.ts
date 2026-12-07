@@ -12,9 +12,9 @@ import type {
   SheetPair,
 } from './types.ts'
 
-const MAX_SMART_ROWS = 10_000
+const MAX_SMART_ROWS = 25_000
 const MAX_MYERS_DISTANCE = 1_500
-const MAX_DP_PAIR_PRODUCT = 2_500
+const MAX_DP_PAIR_PRODUCT = 25_000
 const MAX_DIFF_ENTRIES = 5_000
 const CONTEXT_ROWS = 2
 const FLOAT_EPSILON = 1e-9
@@ -26,8 +26,10 @@ interface NormalizedCell {
   strValue?: string
   boolValue?: boolean
   isDate: boolean
-  /** 用于行指纹的稳定键 */
+  /** 严格单元格指纹（含类型与公式，用于判定两行是否完全一致） */
   sig: string
+  /** 宽松对齐值（去首尾空白、忽略公式位移与微小浮点误差，用于智能行对齐） */
+  alignText: string
   /** 给人看的可读展示值 */
   displayText: string
   /** 原始公式文本（含前导 =） */
@@ -69,16 +71,13 @@ export function normalizeFormula(raw: string): string {
 
 function isDateFormat(pattern?: string): boolean {
   if (!pattern) return false
-  // 去掉双引号内文字和 [...] 颜色/语言标记
   const cleaned = pattern.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '').replace(/\\./g, '')
   if (!/[ymdhs]/i.test(cleaned)) return false
-  // 纯数值占位符不视为日期
   if (/^[#0.,%?E+\-\s();]+$/i.test(cleaned)) return false
   return /(?:yy|dd|mm|yyyy|年|月|日)/i.test(cleaned) || /h+:mm/i.test(cleaned)
 }
 
 function formatExcelDateSerial(serial1900: number): string {
-  // Excel 1900 序列号转 UTC 日期（与 snapshot.ts 中 25569 公式互逆）
   const ms = Math.round((serial1900 - 25569) * 86_400_000)
   const date = new Date(ms)
   if (Number.isNaN(date.getTime())) return String(serial1900)
@@ -112,7 +111,6 @@ function extractFormula(cell: ICellData | undefined): string | undefined {
 
 function normalizeNumberSig(num: number): string {
   if (Object.is(num, -0) || Math.abs(num) < 1e-12) return '0'
-  // 统一有效数字精度，防止 0.30000000000000004 导致行指纹失配
   return String(Number(num.toPrecision(12)))
 }
 
@@ -127,13 +125,14 @@ function normalizeCell(
 
   if (raw === undefined || raw === null || raw === '') {
     if (!formula) {
-      return { empty: true, kind: 'empty', isDate: false, sig: '', displayText: '' }
+      return { empty: true, kind: 'empty', isDate: false, sig: '', alignText: '', displayText: '' }
     }
     return {
       empty: false,
       kind: 'empty',
       isDate: false,
       sig: `F:${formulaKey}`,
+      alignText: '',
       displayText: '',
       formula,
       formulaKey,
@@ -145,13 +144,15 @@ function normalizeCell(
 
   if (typeof raw === 'boolean' || cell?.t === 3) {
     const b = Boolean(raw)
+    const displayText = b ? 'TRUE' : 'FALSE'
     return {
       empty: false,
       kind: 'boolean',
       boolValue: b,
       isDate: false,
       sig: `B:${b ? '1' : '0'}${formulaKey ? `|F:${formulaKey}` : ''}`,
-      displayText: b ? 'TRUE' : 'FALSE',
+      alignText: displayText,
+      displayText,
       formula,
       formulaKey,
     }
@@ -169,6 +170,7 @@ function normalizeCell(
       numValue: normalizedNum,
       isDate: dateFmt,
       sig: `${dateFmt ? 'D' : 'N'}:${numSig}${formulaKey ? `|F:${formulaKey}` : ''}`,
+      alignText: dateFmt ? displayText : numSig,
       displayText,
       formula,
       formulaKey,
@@ -182,6 +184,7 @@ function normalizeCell(
     strValue: text,
     isDate: false,
     sig: `S:${text}${formulaKey ? `|F:${formulaKey}` : ''}`,
+    alignText: text.trim(),
     displayText: text,
     formula,
     formulaKey,
@@ -201,6 +204,14 @@ function valuesEqual(a: NormalizedCell, b: NormalizedCell): boolean {
     return Math.abs(av - bv) <= FLOAT_EPSILON * scale
   }
   return false
+}
+
+function alignCellsMatch(a: NormalizedCell | undefined, b: NormalizedCell | undefined): boolean {
+  if (!a || !b) return false
+  if (a.empty && b.empty) return true
+  if (a.empty || b.empty) return false
+  if (valuesEqual(a, b)) return true
+  return a.alignText !== '' && a.alignText === b.alignText
 }
 
 export function compareNormalizedCells(left: NormalizedCell, right: NormalizedCell): DiffKind | null {
@@ -245,37 +256,62 @@ export function buildSheetPairs(
     })
   }
 
-  // 2. 同名工作表自动配对，左表独有标为已删除
+  // 2. 同名工作表精确配对（其次忽略首尾空白与大小写配对）
   for (const l of useLeft) {
     if (usedLeft.has(l.index)) continue
+    const normLeft = l.name.trim().toLowerCase()
     const match = rightSheets.find((r) => r.name === l.name && !usedRight.has(r.index))
+      ?? rightSheets.find((r) => r.name.trim().toLowerCase() === normLeft && !usedRight.has(r.index))
     if (match) {
       usedLeft.add(l.index)
       usedRight.add(match.index)
       pairs.push({
         key: `matched:${l.index}:${match.index}`,
         kind: 'matched',
-        name: l.name,
+        name: l.name === match.name ? l.name : `${l.name} → ${match.name}`,
         leftIndex: l.index,
         rightIndex: match.index,
         leftName: l.name,
         rightName: match.name,
       })
-    } else {
-      usedLeft.add(l.index)
-      pairs.push({
-        key: `deleted:${l.index}`,
-        kind: 'deleted',
-        name: l.name,
-        leftIndex: l.index,
-        rightIndex: null,
-        leftName: l.name,
-        rightName: null,
-      })
     }
   }
 
-  // 3. 右表独有标为新增
+  const remainingLeft = useLeft.filter((l) => !usedLeft.has(l.index))
+  const remainingRight = useRight.filter((r) => !usedRight.has(r.index))
+
+  // 3. 若两侧各自仅剩 1 张未配对工作表（例如导出重命名了 Sheet1 -> 结果表），自动配对以便直接比对
+  if (remainingLeft.length === 1 && remainingRight.length === 1) {
+    const l = remainingLeft[0]!
+    const r = remainingRight[0]!
+    usedLeft.add(l.index)
+    usedRight.add(r.index)
+    pairs.push({
+      key: `matched:${l.index}:${r.index}`,
+      kind: 'matched',
+      name: `${l.name} → ${r.name}`,
+      leftIndex: l.index,
+      rightIndex: r.index,
+      leftName: l.name,
+      rightName: r.name,
+    })
+  }
+
+  // 4. 其余左表独有标为已删除、右表独有标为新增
+  for (const l of useLeft) {
+    if (usedLeft.has(l.index)) continue
+    usedLeft.add(l.index)
+    pairs.push({
+      key: `deleted:${l.index}`,
+      kind: 'deleted',
+      name: l.name,
+      leftIndex: l.index,
+      rightIndex: null,
+      leftName: l.name,
+      rightName: null,
+    })
+  }
+
   for (const r of useRight) {
     if (usedRight.has(r.index)) continue
     usedRight.add(r.index)
@@ -297,8 +333,6 @@ interface ExtractedRow {
   row: number
   cells: Map<number, NormalizedCell>
   sig: string
-  firstNonEmptyCol: number
-  firstNonEmptyKey: string
 }
 
 interface ExtractedSheet {
@@ -308,6 +342,23 @@ interface ExtractedSheet {
   rows: ExtractedRow[]
   maxRow: number
   maxCol: number
+}
+
+interface ColumnPair {
+  leftCol: number
+  rightCol: number
+  isSerial: boolean
+}
+
+interface ColumnMapping {
+  /** 用于行对齐的共享列映射（按表头匹配或位置重合） */
+  alignPairs: ColumnPair[]
+  /** 是否检测到表头列位移/插删列（存在 leftCol !== rightCol） */
+  headerShifted: boolean
+  leftHeaderRow: number
+  rightHeaderRow: number
+  leftToRightCol: Map<number, number>
+  rightToLeftCol: Map<number, number>
 }
 
 function getSingleSheet(workbook: IWorkbookData | null): Partial<IWorksheetData> | null {
@@ -352,7 +403,7 @@ function extractSheet(workbook: IWorkbookData | null): ExtractedSheet {
   for (let r = 0; r < maxRow; r++) {
     const map = parsedRows.get(r)
     if (!map || map.size === 0) {
-      rows[r] = { row: r, cells: new Map(), sig: '', firstNonEmptyCol: -1, firstNonEmptyKey: '' }
+      rows[r] = { row: r, cells: new Map(), sig: '' }
       continue
     }
     const cols = [...map.keys()].sort((a, b) => a - b)
@@ -361,18 +412,273 @@ function extractSheet(workbook: IWorkbookData | null): ExtractedSheet {
       const c = cols[i]!
       parts[i] = `${c}=${map.get(c)!.sig}`
     }
-    const firstCol = cols[0]!
-    const firstCell = map.get(firstCol)!
     rows[r] = {
       row: r,
       cells: map,
       sig: parts.join('\u001f'),
-      firstNonEmptyCol: firstCol,
-      firstNonEmptyKey: `${firstCol}:${firstCell.kind}:${firstCell.displayText}`,
     }
   }
 
   return { workbook, sheet, date1904, rows, maxRow, maxCol }
+}
+
+/** 识别工作表表头行（跳过顶部空行和跨多列大标题行） */
+function detectSheetHeaderRow(extracted: ExtractedSheet): number {
+  const limit = Math.min(extracted.maxRow, 15)
+  const merges = extracted.sheet?.mergeData ?? []
+  let bestRow = -1
+  let bestScore = -1
+
+  for (let r = 0; r < limit; r++) {
+    const row = extracted.rows[r]
+    if (!row || row.cells.size === 0) continue
+
+    const cells = [...row.cells.values()].filter((c) => !c.empty && c.alignText.length > 0)
+    if (!cells.length) continue
+    if (cells.length === 1) {
+      const wideMerge = merges.some((m) => m.startRow <= r && m.endRow >= r && (m.endColumn - m.startColumn) >= 2)
+      if (wideMerge) continue
+    }
+    if (cells.length < 2) continue
+
+    let strCount = 0
+    let shortCount = 0
+    const distinct = new Set<string>()
+    for (const c of cells) {
+      distinct.add(c.alignText.toLowerCase())
+      if (c.kind === 'string') strCount++
+      if (c.alignText.length <= 28) shortCount++
+    }
+    const strRatio = strCount / cells.length
+    const distinctRatio = distinct.size / cells.length
+    const shortRatio = shortCount / cells.length
+    const score = cells.length * 1.4 + strRatio * 6 + distinctRatio * 4 + shortRatio * 2 - r * 0.45
+
+    if (strRatio >= 0.5 && distinctRatio >= 0.6 && score > bestScore) {
+      bestScore = score
+      bestRow = r
+    }
+  }
+  return bestRow
+}
+
+/** 检测某列是否为自动递增的序号列（如 1, 2, 3, 4...），防止增删行重编号破坏对齐 */
+function isSequentialIndexColumn(extracted: ExtractedSheet, col: number, startRow: number): boolean {
+  let prev: number | null = null
+  let total = 0
+  let stepOne = 0
+  let firstVal: number | null = null
+  const limit = Math.min(extracted.maxRow, startRow + 200)
+
+  for (let r = startRow; r < limit; r++) {
+    const cell = extracted.rows[r]?.cells.get(col)
+    if (!cell || cell.empty) continue
+    let num: number | undefined
+    if (cell.kind === 'number' && !cell.isDate && cell.numValue !== undefined && Number.isInteger(cell.numValue)) {
+      num = cell.numValue
+    } else if (cell.kind === 'string' && /^\d{1,6}$/.test(cell.alignText) && !(cell.alignText.length > 1 && cell.alignText.startsWith('0'))) {
+      num = Number(cell.alignText)
+    } else {
+      return false
+    }
+    if (firstVal === null) firstVal = num
+    if (prev !== null && num === prev + 1) stepOne++
+    prev = num
+    total++
+  }
+
+  if (total < 4 || firstVal === null || firstVal < 0 || firstVal > 1) return false
+  return stepOne / (total - 1) >= 0.85
+}
+
+/** 根据表头名与列结构推导左右表的列映射关系 */
+function buildColumnMapping(left: ExtractedSheet, right: ExtractedSheet): ColumnMapping {
+  const leftHeaderRow = detectSheetHeaderRow(left)
+  const rightHeaderRow = detectSheetHeaderRow(right)
+
+  let rawPairs: Array<{ leftCol: number; rightCol: number }> = []
+  let headerMatched = false
+  let headerShifted = false
+
+  if (leftHeaderRow >= 0 && rightHeaderRow >= 0) {
+    const lCells = left.rows[leftHeaderRow]!.cells
+    const rCells = right.rows[rightHeaderRow]!.cells
+
+    const rightByName = new Map<string, number[]>()
+    const rCols = [...rCells.keys()].sort((a, b) => a - b)
+    let rHeaderCount = 0
+    for (const c of rCols) {
+      const key = rCells.get(c)!.alignText.toLowerCase()
+      if (!key) continue
+      rHeaderCount++
+      const list = rightByName.get(key)
+      if (list) list.push(c)
+      else rightByName.set(key, [c])
+    }
+
+    const lCols = [...lCells.keys()].sort((a, b) => a - b)
+    let lHeaderCount = 0
+    const usedRight = new Set<number>()
+    const matched: Array<{ leftCol: number; rightCol: number }> = []
+
+    // 第一轮：优先精确同名且同列号匹配
+    for (const lc of lCols) {
+      const key = lCells.get(lc)!.alignText.toLowerCase()
+      if (!key) continue
+      lHeaderCount++
+      const candidates = rightByName.get(key)
+      if (candidates?.includes(lc) && !usedRight.has(lc)) {
+        usedRight.add(lc)
+        matched.push({ leftCol: lc, rightCol: lc })
+      }
+    }
+    const matchedLeftSet = new Set(matched.map((m) => m.leftCol))
+    // 第二轮：跨列同名匹配（支持插入/删除/移动列）
+    for (const lc of lCols) {
+      if (matchedLeftSet.has(lc)) continue
+      const key = lCells.get(lc)!.alignText.toLowerCase()
+      if (!key) continue
+      const candidates = rightByName.get(key)
+      const rc = candidates?.find((c) => !usedRight.has(c))
+      if (rc !== undefined) {
+        usedRight.add(rc)
+        matched.push({ leftCol: lc, rightCol: rc })
+      }
+    }
+
+    matched.sort((a, b) => a.leftCol - b.leftCol)
+    const minHeaders = Math.min(lHeaderCount, rHeaderCount)
+    if (matched.length >= Math.max(2, Math.ceil(minHeaders * 0.5)) || (minHeaders === 1 && matched.length === 1)) {
+      headerMatched = true
+      rawPairs = matched
+      headerShifted = matched.some((p) => p.leftCol !== p.rightCol)
+    }
+  }
+
+  if (!headerMatched) {
+    const commonCols = Math.min(left.maxCol, right.maxCol)
+    for (let c = 0; c < commonCols; c++) {
+      rawPairs.push({ leftCol: c, rightCol: c })
+    }
+  }
+
+  const lDataStart = headerMatched ? leftHeaderRow + 1 : 1
+  const rDataStart = headerMatched ? rightHeaderRow + 1 : 1
+
+  const pairs: ColumnPair[] = rawPairs.map((p) => ({
+    leftCol: p.leftCol,
+    rightCol: p.rightCol,
+    isSerial: isSequentialIndexColumn(left, p.leftCol, lDataStart)
+      && isSequentialIndexColumn(right, p.rightCol, rDataStart),
+  }))
+
+  // 至少保留 2 列非序号列；否则不标记任何列为序号列
+  const nonSerialCount = pairs.filter((p) => !p.isSerial).length
+  if (nonSerialCount < 2) {
+    for (const p of pairs) p.isSerial = false
+  }
+
+  const leftToRightCol = new Map<number, number>()
+  const rightToLeftCol = new Map<number, number>()
+  if (headerShifted) {
+    for (const p of pairs) {
+      leftToRightCol.set(p.leftCol, p.rightCol)
+      rightToLeftCol.set(p.rightCol, p.leftCol)
+    }
+  }
+
+  return {
+    alignPairs: pairs,
+    headerShifted,
+    leftHeaderRow: headerMatched ? leftHeaderRow : -1,
+    rightHeaderRow: headerMatched ? rightHeaderRow : -1,
+    leftToRightCol,
+    rightToLeftCol,
+  }
+}
+
+/** 按共享非序号列构造宽松行指纹（忽略新增列、序号重排和公式位移） */
+function buildCoreSignatures(
+  extracted: ExtractedSheet,
+  pairs: ColumnPair[],
+  side: 'left' | 'right',
+): string[] {
+  const activePairs = pairs.filter((p) => !p.isSerial)
+  const usePairs = activePairs.length ? activePairs : pairs
+  const sigs = new Array<string>(extracted.maxRow)
+
+  for (let r = 0; r < extracted.maxRow; r++) {
+    const row = extracted.rows[r]!
+    if (row.cells.size === 0) {
+      sigs[r] = ''
+      continue
+    }
+    const parts: string[] = []
+    for (let idx = 0; idx < usePairs.length; idx++) {
+      const pair = usePairs[idx]!
+      const col = side === 'left' ? pair.leftCol : pair.rightCol
+      const cell = row.cells.get(col)
+      if (!cell || cell.empty || !cell.alignText) continue
+      parts.push(`${idx}=${cell.alignText}`)
+    }
+    if (parts.length) {
+      sigs[r] = parts.join('\u001f')
+    } else {
+      // 该行非序号共享列全空但行内仍有内容（例如仅在 A 列填写的标题行或独占列数据）：
+      // 回退到整行原始文本指纹，避免被误判为空行而与空白行/不同标题行对齐
+      const fallback: string[] = []
+      const cols = [...row.cells.keys()].sort((a, b) => a - b)
+      for (const c of cols) {
+        const cell = row.cells.get(c)!
+        if (!cell.empty && cell.alignText) fallback.push(`${c}=${cell.alignText}`)
+      }
+      sigs[r] = fallback.length ? `RAW:${fallback.join('\u001f')}` : ''
+    }
+  }
+  return sigs
+}
+
+/** 计算每一共享列的区分度权重（越接近唯一键权重越高，重复值多的列权重低，序号列极低） */
+function computeColumnWeights(
+  left: ExtractedSheet,
+  right: ExtractedSheet,
+  pairs: ColumnPair[],
+): number[] {
+  const weights = new Array<number>(pairs.length)
+  const lSample = Math.min(left.maxRow, 2000)
+  const rSample = Math.min(right.maxRow, 2000)
+
+  for (let idx = 0; idx < pairs.length; idx++) {
+    const pair = pairs[idx]!
+    if (pair.isSerial) {
+      weights[idx] = 0.2
+      continue
+    }
+    const seen = new Set<string>()
+    let nonEmpty = 0
+    for (let r = 0; r < lSample; r++) {
+      const val = left.rows[r]?.cells.get(pair.leftCol)?.alignText
+      if (val) {
+        nonEmpty++
+        seen.add(val)
+      }
+    }
+    for (let r = 0; r < rSample; r++) {
+      const val = right.rows[r]?.cells.get(pair.rightCol)?.alignText
+      if (val) {
+        nonEmpty++
+        seen.add(val)
+      }
+    }
+    if (nonEmpty === 0) {
+      weights[idx] = 0.5
+      continue
+    }
+    // 唯一度 ∈ (0, 1] -> 权重 ∈ [0.6, 2.2]
+    const distinctRatio = Math.min(1, seen.size / (nonEmpty * 0.5 + 1))
+    weights[idx] = 0.6 + distinctRatio * 1.6
+  }
+  return weights
 }
 
 type DiffOp =
@@ -382,7 +688,6 @@ type DiffOp =
 
 /**
  * Myers O(ND) 序列 Diff（带公共前后缀裁剪与最大编辑距离保护）。
- * 当编辑距离超过 maxD 时返回 null，调用方回退到坐标对齐，保证大表不卡顿。
  */
 function myersDiff(left: string[], right: string[], maxD = MAX_MYERS_DISTANCE): DiffOp[] | null {
   const nTotal = left.length
@@ -420,7 +725,6 @@ function myersDiff(left: string[], right: string[], maxD = MAX_MYERS_DISTANCE): 
     let foundD = -1
 
     for (let d = 0; d <= limit; d++) {
-      // 只保存当前步用到的 [-d, d] 范围
       const snap = new Int32Array(2 * d + 1)
       for (let k = -d; k <= d; k += 2) {
         let x: number
@@ -447,7 +751,6 @@ function myersDiff(left: string[], right: string[], maxD = MAX_MYERS_DISTANCE): 
 
     if (foundD < 0) return null
 
-    // 回溯路径
     const midOps: DiffOp[] = []
     let x = n
     let y = m
@@ -490,33 +793,306 @@ function myersDiff(left: string[], right: string[], maxD = MAX_MYERS_DISTANCE): 
   return result
 }
 
-/** 计算两行的内容相似度（0 ~ 1），前两非空列权重更高（常为主键/编号列） */
-function rowSimilarity(left: ExtractedRow, right: ExtractedRow): number {
+/** O(K log K) Patience LIS：从按左行号升序的候选配对中选出最长的单调保序配对子序列 */
+function longestIncreasingPairs(candidates: Array<[number, number]>): Array<[number, number]> {
+  const k = candidates.length
+  if (k <= 1) return candidates
+
+  const tails: number[] = [] // 存 candidates 下标
+  const prev = new Int32Array(k).fill(-1)
+
+  for (let i = 0; i < k; i++) {
+    const rVal = candidates[i]![1]
+    let lo = 0
+    let hi = tails.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (candidates[tails[mid]!]![1] < rVal) lo = mid + 1
+      else hi = mid
+    }
+    if (lo > 0) prev[i] = tails[lo - 1]!
+    if (lo === tails.length) tails.push(i)
+    else tails[lo] = i
+  }
+
+  const out: Array<[number, number]> = []
+  let curr = tails[tails.length - 1] ?? -1
+  while (curr >= 0) {
+    out.push(candidates[curr]!)
+    curr = prev[curr]!
+  }
+  out.reverse()
+  return out
+}
+
+/** 在 [lStart, lEnd) × [rStart, rEnd) 区间查找两边各仅出现 1 次的唯一行签名并求 LIS 锚点 */
+function findUniqueSigAnchors(
+  leftSigs: string[],
+  rightSigs: string[],
+  lStart: number,
+  lEnd: number,
+  rStart: number,
+  rEnd: number,
+): Array<[number, number]> {
+  const leftPos = new Map<string, number>() // -1 表示重复
+  for (let l = lStart; l < lEnd; l++) {
+    const s = leftSigs[l]!
+    if (!s) continue
+    if (leftPos.has(s)) leftPos.set(s, -1)
+    else leftPos.set(s, l)
+  }
+
+  const rightPos = new Map<string, number>()
+  for (let r = rStart; r < rEnd; r++) {
+    const s = rightSigs[r]!
+    if (!s || !leftPos.has(s) || leftPos.get(s) === -1) continue
+    if (rightPos.has(s)) rightPos.set(s, -1)
+    else rightPos.set(s, r)
+  }
+
+  const pairs: Array<[number, number]> = []
+  for (let l = lStart; l < lEnd; l++) {
+    const s = leftSigs[l]!
+    if (!s) continue
+    if (leftPos.get(s) !== l) continue
+    const r = rightPos.get(s)
+    if (r !== undefined && r >= 0) pairs.push([l, r])
+  }
+  return longestIncreasingPairs(pairs)
+}
+
+/** 针对大区间含重复行的场景：用 2 行连续签名（shingle）定位局部唯一块，避免退化到首行坐标比对 */
+function findShingleAnchors(
+  leftSigs: string[],
+  rightSigs: string[],
+  lStart: number,
+  lEnd: number,
+  rStart: number,
+  rEnd: number,
+): Array<[number, number]> {
+  if (lEnd - lStart < 2 || rEnd - rStart < 2) return []
+  const leftShingle = new Map<string, number>()
+  for (let l = lStart; l < lEnd - 1; l++) {
+    const a = leftSigs[l]!
+    const b = leftSigs[l + 1]!
+    if (!a || !b) continue
+    const key = `${a}\u001e${b}`
+    if (leftShingle.has(key)) leftShingle.set(key, -1)
+    else leftShingle.set(key, l)
+  }
+
+  const rightShingle = new Map<string, number>()
+  for (let r = rStart; r < rEnd - 1; r++) {
+    const a = rightSigs[r]!
+    const b = rightSigs[r + 1]!
+    if (!a || !b) continue
+    const key = `${a}\u001e${b}`
+    if (!leftShingle.has(key) || leftShingle.get(key) === -1) continue
+    if (rightShingle.has(key)) rightShingle.set(key, -1)
+    else rightShingle.set(key, r)
+  }
+
+  const candidates: Array<[number, number]> = []
+  for (let l = lStart; l < lEnd - 1; l++) {
+    const a = leftSigs[l]!
+    const b = leftSigs[l + 1]!
+    if (!a || !b) continue
+    const key = `${a}\u001e${b}`
+    if (leftShingle.get(key) !== l) continue
+    const r = rightShingle.get(key)
+    if (r !== undefined && r >= 0) candidates.push([l, r])
+  }
+  if (!candidates.length) return []
+
+  const lis = longestIncreasingPairs(candidates)
+  // 把每对 2 行 shingle 展开为不重叠的精确锚点
+  const anchors: Array<[number, number]> = []
+  let lastL = lStart - 1
+  let lastR = rStart - 1
+  for (const [l, r] of lis) {
+    for (let offset = 0; offset < 2; offset++) {
+      const nl = l + offset
+      const nr = r + offset
+      if (nl > lastL && nr > lastR && leftSigs[nl] === rightSigs[nr]) {
+        anchors.push([nl, nr])
+        lastL = nl
+        lastR = nr
+      }
+    }
+  }
+  return anchors
+}
+
+/** 计算两行在共享列映射下的加权相似度（0 ~ 1） */
+function rowSimilarity(
+  left: ExtractedRow,
+  right: ExtractedRow,
+  pairs: ColumnPair[],
+  weights: number[],
+): number {
   if (left.cells.size === 0 && right.cells.size === 0) return 1
   if (left.cells.size === 0 || right.cells.size === 0) return 0
 
-  const cols = new Set<number>()
-  for (const c of left.cells.keys()) cols.add(c)
-  for (const c of right.cells.keys()) cols.add(c)
-
-  const sortedCols = [...cols].sort((a, b) => a - b)
   let matched = 0
   let total = 0
 
-  for (let idx = 0; idx < sortedCols.length; idx++) {
-    const col = sortedCols[idx]!
-    const weight = idx < 2 ? 1.5 : 1
-    total += weight
-    const lc = left.cells.get(col)
-    const rc = right.cells.get(col)
-    if (!lc || !rc) continue
-    if (valuesEqual(lc, rc)) {
-      matched += weight
+  for (let idx = 0; idx < pairs.length; idx++) {
+    const pair = pairs[idx]!
+    const lc = left.cells.get(pair.leftCol)
+    const rc = right.cells.get(pair.rightCol)
+    if ((!lc || lc.empty) && (!rc || rc.empty)) continue
+    const w = weights[idx] ?? 1
+    total += w
+    if (!lc || !rc || lc.empty || rc.empty) continue
+    if (alignCellsMatch(lc, rc)) {
+      matched += w
     } else if (lc.formulaKey && rc.formulaKey && lc.formulaKey === rc.formulaKey) {
-      matched += weight * 0.5
+      matched += w * 0.5
     }
   }
   return total > 0 ? matched / total : 0
+}
+
+/**
+ * 在无精确整行匹配的区间内，自动识别最具区分度的主键列（或双列组合键）并做 Patience LIS 锚定。
+ * 解决“整表新增/修改了某列或改了数值，导致整行指纹失配而退化为首行比对”的核心痛点。
+ */
+function findKeyColumnAnchors(
+  leftRows: ExtractedRow[],
+  rightRows: ExtractedRow[],
+  lStart: number,
+  lEnd: number,
+  rStart: number,
+  rEnd: number,
+  pairs: ColumnPair[],
+  weights: number[],
+): Array<[number, number]> {
+  const n = lEnd - lStart
+  const m = rEnd - rStart
+  if (n < 2 || m < 2) return []
+
+  const nonSerialIndices: number[] = []
+  for (let idx = 0; idx < pairs.length; idx++) {
+    if (!pairs[idx]!.isSerial) nonSerialIndices.push(idx)
+  }
+  if (!nonSerialIndices.length) return []
+
+  interface KeyCandidate {
+    score: number
+    anchors: Array<[number, number]>
+  }
+
+  let best: KeyCandidate | null = null
+
+  const evaluateKey = (
+    leftKeyFn: (r: number) => string,
+    rightKeyFn: (r: number) => string,
+    bonus: number,
+  ) => {
+    const leftPos = new Map<string, number>()
+    let lNonEmpty = 0
+    for (let l = lStart; l < lEnd; l++) {
+      const k = leftKeyFn(l)
+      if (!k) continue
+      lNonEmpty++
+      if (leftPos.has(k)) leftPos.set(k, -1)
+      else leftPos.set(k, l)
+    }
+    if (lNonEmpty < 2) return
+
+    const rightPos = new Map<string, number>()
+    let rNonEmpty = 0
+    for (let r = rStart; r < rEnd; r++) {
+      const k = rightKeyFn(r)
+      if (!k) continue
+      rNonEmpty++
+      if (rightPos.has(k)) rightPos.set(k, -1)
+      else rightPos.set(k, r)
+    }
+    if (rNonEmpty < 2) return
+
+    const rawPairs: Array<[number, number]> = []
+    let uniqueLeft = 0
+    for (const [k, l] of leftPos.entries()) {
+      if (l < 0) continue
+      uniqueLeft++
+      const r = rightPos.get(k)
+      if (r !== undefined && r >= 0) rawPairs.push([l, r])
+    }
+    if (rawPairs.length < 2) return
+
+    rawPairs.sort((a, b) => a[0] - b[0])
+    const lis = longestIncreasingPairs(rawPairs)
+    const minSide = Math.min(lNonEmpty, rNonEmpty)
+    const overlapRatio = lis.length / minSide
+    if (lis.length < 2 || (overlapRatio < 0.15 && lis.length < 5)) return
+
+    // 抽样校验整行内容相似度，避免小整数或偶然碰撞列产生误锚定
+    const step = Math.max(1, Math.floor(lis.length / 40))
+    let simSum = 0
+    let sampled = 0
+    for (let i = 0; i < lis.length; i += step) {
+      const [l, r] = lis[i]!
+      simSum += rowSimilarity(leftRows[l]!, rightRows[r]!, pairs, weights)
+      sampled++
+    }
+    const avgSim = sampled > 0 ? simSum / sampled : 0
+    const uniqueness = uniqueLeft / lNonEmpty
+    if (avgSim < 0.22 && !(uniqueness >= 0.8 && avgSim >= 0.12)) return
+
+    const score = lis.length * (0.45 + avgSim * 1.2 + uniqueness * 0.4) * bonus
+    if (!best || score > best.score) {
+      best = { score, anchors: lis }
+    }
+  }
+
+  // 1. 尝试单列主键（记录唯一度最高的列以便必要时构造双列组合键）
+  const colStats: Array<{ idx: number; distinct: number }> = []
+  for (const idx of nonSerialIndices) {
+    const pair = pairs[idx]!
+    const seen = new Set<string>()
+    const sampleEnd = Math.min(lEnd, lStart + 500)
+    for (let l = lStart; l < sampleEnd; l++) {
+      const val = leftRows[l]!.cells.get(pair.leftCol)?.alignText
+      if (val) seen.add(val)
+    }
+    colStats.push({ idx, distinct: seen.size })
+    if (seen.size >= 2) {
+      evaluateKey(
+        (l) => leftRows[l]!.cells.get(pair.leftCol)?.alignText ?? '',
+        (r) => rightRows[r]!.cells.get(pair.rightCol)?.alignText ?? '',
+        1.0,
+      )
+    }
+  }
+
+  // 2. 若单列锚定覆盖率不足 60%，尝试前 3 个高基数列的两两组合键（如 客户+日期、商品+规格）
+  const bestCovered = best ? (best as KeyCandidate).anchors.length / Math.min(n, m) : 0
+  if (bestCovered < 0.6 && colStats.length >= 2) {
+    colStats.sort((a, b) => b.distinct - a.distinct)
+    const top = colStats.slice(0, 3).map((s) => s.idx)
+    for (let a = 0; a < top.length; a++) {
+      for (let b = a + 1; b < top.length; b++) {
+        const p1 = pairs[top[a]!]!
+        const p2 = pairs[top[b]!]!
+        evaluateKey(
+          (l) => {
+            const v1 = leftRows[l]!.cells.get(p1.leftCol)?.alignText ?? ''
+            const v2 = leftRows[l]!.cells.get(p2.leftCol)?.alignText ?? ''
+            return v1 && v2 ? `${v1}\u001f${v2}` : ''
+          },
+          (r) => {
+            const v1 = rightRows[r]!.cells.get(p1.rightCol)?.alignText ?? ''
+            const v2 = rightRows[r]!.cells.get(p2.rightCol)?.alignText ?? ''
+            return v1 && v2 ? `${v1}\u001f${v2}` : ''
+          },
+          0.95,
+        )
+      }
+    }
+  }
+
+  return best ? (best as KeyCandidate).anchors : []
 }
 
 interface RawAlignedRow {
@@ -525,38 +1101,47 @@ interface RawAlignedRow {
   rightRow: number | null
 }
 
-/** 将同一变更块内的 delete 行和 insert 行做单调相似度配对，识别“修改行” */
+/** 将同一变更块内的 delete 行和 insert 行做单调加权相似度配对，识别“修改行” */
 function pairChangeHunk(
   delIndices: number[],
   insIndices: number[],
   leftRows: ExtractedRow[],
   rightRows: ExtractedRow[],
+  pairs: ColumnPair[],
+  weights: number[],
 ): RawAlignedRow[] {
   if (!delIndices.length) return insIndices.map((r) => ({ kind: 'added', leftRow: null, rightRow: r }))
   if (!insIndices.length) return delIndices.map((l) => ({ kind: 'deleted', leftRow: l, rightRow: null }))
 
-  // 单行对单行：同一位置改写 1 行，只要两边都非空，直接配成修改行以便直观高亮改动的单元格
   if (delIndices.length === 1 && insIndices.length === 1) {
     const l = delIndices[0]!
     const r = insIndices[0]!
     const lr = leftRows[l]!
     const rr = rightRows[r]!
     if (lr.cells.size > 0 && rr.cells.size > 0) {
-      return [{ kind: 'modified', leftRow: l, rightRow: r }]
+      const sim = rowSimilarity(lr, rr, pairs, weights)
+      // 单列修改或至少共享部分单元格时配成修改行；多列且完全无交集时拆分为删+增更清晰
+      if (sim >= 0.15 || (lr.cells.size <= 1 && rr.cells.size <= 1)) {
+        return [{ kind: 'modified', leftRow: l, rightRow: r }]
+      }
+      return [
+        { kind: 'deleted', leftRow: l, rightRow: null },
+        { kind: 'added', leftRow: null, rightRow: r },
+      ]
     }
   }
 
   const L = delIndices.length
   const R = insIndices.length
-  const pairs: Array<[number, number]> = []
+  const matchedPairs: Array<[number, number]> = []
 
   if (L * R <= MAX_DP_PAIR_PRODUCT) {
-    const THRESHOLD = 0.35
+    const THRESHOLD = 0.32
     const scores = new Float64Array(L * R)
     for (let i = 0; i < L; i++) {
       const lr = leftRows[delIndices[i]!]!
       for (let j = 0; j < R; j++) {
-        scores[i * R + j] = rowSimilarity(lr, rightRows[insIndices[j]!]!)
+        scores[i * R + j] = rowSimilarity(lr, rightRows[insIndices[j]!]!, pairs, weights)
       }
     }
     const cols = R + 1
@@ -590,7 +1175,7 @@ function pairChangeHunk(
     while (i > 0 && j > 0) {
       const d = dir[i * cols + j]
       if (d === 3) {
-        pairs.push([i - 1, j - 1])
+        matchedPairs.push([i - 1, j - 1])
         i--
         j--
       } else if (d === 1) {
@@ -599,27 +1184,41 @@ function pairChangeHunk(
         j--
       }
     }
-    pairs.reverse()
+    matchedPairs.reverse()
   } else {
-    // 大变更块降级：按第一非空列文本做单调 1:1 匹配（O(L + R)）
-    const rightByKey = new Map<string, number[]>()
-    for (let j = 0; j < R; j++) {
-      const key = rightRows[insIndices[j]!]!.firstNonEmptyKey
-      if (!key) continue
-      const list = rightByKey.get(key)
-      if (list) list.push(j)
-      else rightByKey.set(key, [j])
+    // 超大块降级：选取区分度最高的非序号列做单调匹配（不再盲目使用可能是序号的第 1 列）
+    let bestColIdx = -1
+    let bestWeight = -1
+    for (let idx = 0; idx < pairs.length; idx++) {
+      if (pairs[idx]!.isSerial) continue
+      const w = weights[idx] ?? 1
+      if (w > bestWeight) {
+        bestWeight = w
+        bestColIdx = idx
+      }
     }
-    let lastRight = -1
-    for (let i = 0; i < L; i++) {
-      const key = leftRows[delIndices[i]!]!.firstNonEmptyKey
-      if (!key) continue
-      const list = rightByKey.get(key)
-      if (!list) continue
-      const found = list.find((idx) => idx > lastRight)
-      if (found !== undefined) {
-        pairs.push([i, found])
-        lastRight = found
+    if (bestColIdx >= 0) {
+      const pair = pairs[bestColIdx]!
+      const rightByKey = new Map<string, number[]>()
+      for (let j = 0; j < R; j++) {
+        const key = rightRows[insIndices[j]!]!.cells.get(pair.rightCol)?.alignText
+        if (!key) continue
+        const list = rightByKey.get(key)
+        if (list) list.push(j)
+        else rightByKey.set(key, [j])
+      }
+      let lastRight = -1
+      for (let i = 0; i < L; i++) {
+        const lr = leftRows[delIndices[i]!]!
+        const key = lr.cells.get(pair.leftCol)?.alignText
+        if (!key) continue
+        const list = rightByKey.get(key)
+        if (!list) continue
+        const found = list.find((idx) => idx > lastRight && rowSimilarity(lr, rightRows[insIndices[idx]!]!, pairs, weights) >= 0.3)
+        if (found !== undefined) {
+          matchedPairs.push([i, found])
+          lastRight = found
+        }
       }
     }
   }
@@ -627,7 +1226,7 @@ function pairChangeHunk(
   const out: RawAlignedRow[] = []
   let prevI = 0
   let prevJ = 0
-  for (const [pi, pj] of pairs) {
+  for (const [pi, pj] of matchedPairs) {
     for (let i = prevI; i < pi; i++) out.push({ kind: 'deleted', leftRow: delIndices[i]!, rightRow: null })
     for (let j = prevJ; j < pj; j++) out.push({ kind: 'added', leftRow: null, rightRow: insIndices[j]! })
     out.push({ kind: 'modified', leftRow: delIndices[pi]!, rightRow: insIndices[pj]! })
@@ -639,13 +1238,47 @@ function pairChangeHunk(
   return out
 }
 
+/** 精确判断配对后的左右两行在所有列上是否完全无差异 */
+function isPairedRowIdentical(
+  leftRow: ExtractedRow | undefined,
+  rightRow: ExtractedRow | undefined,
+  mapping: ColumnMapping,
+): boolean {
+  if (!mapping.headerShifted) {
+    return (leftRow?.sig ?? '') === (rightRow?.sig ?? '')
+  }
+  const lCells = leftRow?.cells
+  const rCells = rightRow?.cells
+  const visitedRight = new Set<number>()
+
+  if (lCells) {
+    for (const [lc, lCell] of lCells.entries()) {
+      const rc = mapping.leftToRightCol.get(lc)
+      if (rc === undefined) return false
+      visitedRight.add(rc)
+      const rCell = rCells?.get(rc) ?? EMPTY_NORM
+      if (compareNormalizedCells(lCell, rCell) !== null) return false
+    }
+  }
+  if (rCells) {
+    for (const [rc, rCell] of rCells.entries()) {
+      if (visitedRight.has(rc)) continue
+      const lc = mapping.rightToLeftCol.get(rc)
+      if (lc === undefined) return false
+      const lCell = lCells?.get(lc) ?? EMPTY_NORM
+      if (compareNormalizedCells(lCell, rCell) !== null) return false
+    }
+  }
+  return true
+}
+
 function alignRows(
   left: ExtractedSheet,
   right: ExtractedSheet,
   requestedMode: AlignMode,
   notices: string[],
+  mapping: ColumnMapping,
 ): { rows: RawAlignedRow[]; effectiveMode: AlignMode } {
-  // 单侧表（新增 Sheet / 删除 Sheet）
   if (!left.sheet && right.sheet) {
     return {
       rows: right.rows.map((r) => ({ kind: 'added', leftRow: null, rightRow: r.row })),
@@ -669,36 +1302,187 @@ function alignRows(
     return { rows: coordinateAlign(left, right, maxRow), effectiveMode: 'coordinate' }
   }
 
-  const leftSigs = left.rows.map((r) => r.sig)
-  const rightSigs = right.rows.map((r) => r.sig)
-  const ops = myersDiff(leftSigs, rightSigs, MAX_MYERS_DISTANCE)
-  if (!ops) {
-    notices.push('两张表的数据结构差异较大，已自动切换为「按坐标对齐」展示。')
-    return { rows: coordinateAlign(left, right, maxRow), effectiveMode: 'coordinate' }
-  }
+  const leftCore = buildCoreSignatures(left, mapping.alignPairs, 'left')
+  const rightCore = buildCoreSignatures(right, mapping.alignPairs, 'right')
+  const colWeights = computeColumnWeights(left, right, mapping.alignPairs)
 
   const aligned: RawAlignedRow[] = []
-  let delBuf: number[] = []
-  let insBuf: number[] = []
 
-  const flush = () => {
-    if (!delBuf.length && !insBuf.length) return
-    aligned.push(...pairChangeHunk(delBuf, insBuf, left.rows, right.rows))
-    delBuf = []
-    insBuf = []
+  const emitPair = (l: number, r: number) => {
+    const identical = isPairedRowIdentical(left.rows[l], right.rows[r], mapping)
+    aligned.push({ kind: identical ? 'same' : 'modified', leftRow: l, rightRow: r })
   }
 
-  for (const op of ops) {
-    if (op.type === 'equal') {
-      flush()
-      aligned.push({ kind: 'same', leftRow: op.left, rightRow: op.right })
-    } else if (op.type === 'delete') {
-      delBuf.push(op.left)
-    } else {
-      insBuf.push(op.right)
+  const alignHunk = (delIndices: number[], insIndices: number[], depth: number) => {
+    if (!delIndices.length) {
+      for (const r of insIndices) aligned.push({ kind: 'added', leftRow: null, rightRow: r })
+      return
+    }
+    if (!insIndices.length) {
+      for (const l of delIndices) aligned.push({ kind: 'deleted', leftRow: l, rightRow: null })
+      return
+    }
+    // 对连续索引块先尝试自动主键列锚定（解决全表数值/状态改动时准确对齐每条记录）
+    const isContiguous =
+      delIndices[delIndices.length - 1]! - delIndices[0]! === delIndices.length - 1
+      && insIndices[insIndices.length - 1]! - insIndices[0]! === insIndices.length - 1
+
+    if (isContiguous && depth < 6 && delIndices.length >= 2 && insIndices.length >= 2) {
+      const lStart = delIndices[0]!
+      const lEnd = lStart + delIndices.length
+      const rStart = insIndices[0]!
+      const rEnd = rStart + insIndices.length
+      const keyAnchors = findKeyColumnAnchors(
+        left.rows, right.rows, lStart, lEnd, rStart, rEnd, mapping.alignPairs, colWeights,
+      )
+      if (keyAnchors.length) {
+        let curL = lStart
+        let curR = rStart
+        for (const [al, ar] of keyAnchors) {
+          if (al > curL || ar > curR) {
+            alignSegment(curL, al, curR, ar, depth + 1, false)
+          }
+          emitPair(al, ar)
+          curL = al + 1
+          curR = ar + 1
+        }
+        if (curL < lEnd || curR < rEnd) {
+          alignSegment(curL, lEnd, curR, rEnd, depth + 1, false)
+        }
+        return
+      }
+    }
+
+    const paired = pairChangeHunk(delIndices, insIndices, left.rows, right.rows, mapping.alignPairs, colWeights)
+    for (const row of paired) {
+      if (row.leftRow !== null && row.rightRow !== null) {
+        emitPair(row.leftRow, row.rightRow)
+      } else {
+        aligned.push(row)
+      }
     }
   }
-  flush()
+
+  const alignSegment = (
+    lStart: number,
+    lEnd: number,
+    rStart: number,
+    rEnd: number,
+    depth: number,
+    allowHeaderAnchor: boolean,
+  ) => {
+    // 1. 裁剪两端精确相同的前后缀（使用共享核心签名）
+    let ls = lStart
+    let rs = rStart
+    let le = lEnd
+    let re = rEnd
+
+    const prefixPairs: Array<[number, number]> = []
+    while (ls < le && rs < re && leftCore[ls] === rightCore[rs]) {
+      // 跳过空行被错误吞进前导标题区：仅当非空或两头都在同位时直接配对
+      prefixPairs.push([ls, rs])
+      ls++
+      rs++
+    }
+    const suffixPairs: Array<[number, number]> = []
+    while (ls < le && rs < re && leftCore[le - 1] === rightCore[re - 1]) {
+      le--
+      re--
+      suffixPairs.push([le, re])
+    }
+    suffixPairs.reverse()
+
+    for (const [l, r] of prefixPairs) emitPair(l, r)
+
+    const n = le - ls
+    const m = re - rs
+
+    if (n === 0 && m === 0) {
+      // done
+    } else if (n === 0) {
+      for (let r = rs; r < re; r++) aligned.push({ kind: 'added', leftRow: null, rightRow: r })
+    } else if (m === 0) {
+      for (let l = ls; l < le; l++) aligned.push({ kind: 'deleted', leftRow: l, rightRow: null })
+    } else if (
+      allowHeaderAnchor
+      && mapping.leftHeaderRow >= ls && mapping.leftHeaderRow < le
+      && mapping.rightHeaderRow >= rs && mapping.rightHeaderRow < re
+    ) {
+      // 2. 优先锚定检测到的表头行（解决一侧顶部新增标题/说明行导致整张表错位）
+      const lh = mapping.leftHeaderRow
+      const rh = mapping.rightHeaderRow
+      if (lh > ls || rh > rs) alignSegment(ls, lh, rs, rh, depth + 1, false)
+      emitPair(lh, rh)
+      if (lh + 1 < le || rh + 1 < re) alignSegment(lh + 1, le, rh + 1, re, depth + 1, false)
+    } else {
+      // 3. Stage A：唯一核心签名 Patience LIS（O(N log N)，无编辑距离上限，任意位置重合都能精准锁定）
+      const uniqueAnchors = depth < 12 ? findUniqueSigAnchors(leftCore, rightCore, ls, le, rs, re) : []
+      if (uniqueAnchors.length) {
+        let curL = ls
+        let curR = rs
+        for (const [al, ar] of uniqueAnchors) {
+          if (al > curL || ar > curR) alignSegment(curL, al, curR, ar, depth + 1, false)
+          emitPair(al, ar)
+          curL = al + 1
+          curR = ar + 1
+        }
+        if (curL < le || curR < re) alignSegment(curL, le, curR, re, depth + 1, false)
+      } else {
+        // 4. Stage B：大区间重复行 2-行 Shingle 块锚定
+        const shingleAnchors = (depth < 8 && n + m > MAX_MYERS_DISTANCE)
+          ? findShingleAnchors(leftCore, rightCore, ls, le, rs, re)
+          : []
+        if (shingleAnchors.length) {
+          let curL = ls
+          let curR = rs
+          for (const [al, ar] of shingleAnchors) {
+            if (al > curL || ar > curR) alignSegment(curL, al, curR, ar, depth + 1, false)
+            emitPair(al, ar)
+            curL = al + 1
+            curR = ar + 1
+          }
+          if (curL < le || curR < re) alignSegment(curL, le, curR, re, depth + 1, false)
+        } else {
+          // 5. Stage C：Myers Diff 匹配剩余重复精确行
+          const ops = (n + m <= MAX_MYERS_DISTANCE * 2)
+            ? myersDiff(leftCore.slice(ls, le), rightCore.slice(rs, re), MAX_MYERS_DISTANCE)
+            : null
+          const hasEqual = ops?.some((op) => op.type === 'equal') ?? false
+
+          if (ops && hasEqual) {
+            let delBuf: number[] = []
+            let insBuf: number[] = []
+            const flushBuf = () => {
+              if (!delBuf.length && !insBuf.length) return
+              alignHunk(delBuf, insBuf, depth + 1)
+              delBuf = []
+              insBuf = []
+            }
+            for (const op of ops) {
+              if (op.type === 'equal') {
+                flushBuf()
+                emitPair(ls + op.left, rs + op.right)
+              } else if (op.type === 'delete') {
+                delBuf.push(ls + op.left)
+              } else {
+                insBuf.push(rs + op.right)
+              }
+            }
+            flushBuf()
+          } else {
+            // 6. Stage D & E：自动主键列锚定 + 加权相似度 DP
+            const delIndices = Array.from({ length: n }, (_, i) => ls + i)
+            const insIndices = Array.from({ length: m }, (_, i) => rs + i)
+            alignHunk(delIndices, insIndices, depth + 1)
+          }
+        }
+      }
+    }
+
+    for (const [l, r] of suffixPairs) emitPair(l, r)
+  }
+
+  alignSegment(0, left.maxRow, 0, right.maxRow, 0, true)
 
   // 尾部纯新增/纯删除（如空白模板在末尾填满数据）：若对侧超出有效数据区且未发生行号错位，
   // 直接对应原行号以保留空白模板的原始网格线与合并单元格，避免用灰色占位行覆盖。
@@ -739,7 +1523,7 @@ function coordinateAlign(left: ExtractedSheet, right: ExtractedSheet, maxRow: nu
 }
 
 /** 过滤「仅看差异行」，在被折叠区间插入 fold 行 */
-function buildDisplayRows(aligned: RawAlignedRow[], onlyDiffRows: boolean): AlignedRowMeta[] {
+function buildDisplayRows(aligned: RawAlignedRow[], onlyDiffRows: boolean, headerRowIdx = 0): AlignedRowMeta[] {
   if (!onlyDiffRows) {
     return aligned.map((row) => ({ leftRow: row.leftRow, rightRow: row.rightRow, kind: row.kind }))
   }
@@ -750,8 +1534,8 @@ function buildDisplayRows(aligned: RawAlignedRow[], onlyDiffRows: boolean): Alig
   }
 
   const keep = new Uint8Array(aligned.length)
-  // 保留第 0 行（通常是表头）
   if (aligned.length > 0) keep[0] = 1
+  if (headerRowIdx > 0 && headerRowIdx < aligned.length) keep[headerRowIdx] = 1
 
   for (let i = 0; i < aligned.length; i++) {
     if (aligned[i]!.kind !== 'same') {
@@ -761,7 +1545,6 @@ function buildDisplayRows(aligned: RawAlignedRow[], onlyDiffRows: boolean): Alig
     }
   }
 
-  // 如果两个保留块之间只夹了 1 行未变化行，直接展示这 1 行（不折）
   for (let i = 1; i < aligned.length - 1; i++) {
     if (!keep[i] && keep[i - 1] && keep[i + 1]) keep[i] = 1
   }
@@ -785,7 +1568,7 @@ function buildDisplayRows(aligned: RawAlignedRow[], onlyDiffRows: boolean): Alig
   return out
 }
 
-const EMPTY_NORM: NormalizedCell = { empty: true, kind: 'empty', isDate: false, sig: '', displayText: '' }
+const EMPTY_NORM: NormalizedCell = { empty: true, kind: 'empty', isDate: false, sig: '', alignText: '', displayText: '' }
 
 // ---- Diff 视觉调色板（高可读、柔和克制） ----
 const DIFF_PALETTE: Record<DiffKind, { bg: string; fg: string; border: string; rowBg: string }> = {
@@ -810,7 +1593,6 @@ function makeDiffBorder(rgb: string): IBorderData {
   return { t: edge, b: edge, l: edge, r: edge }
 }
 
-/** 构造带样式去重的快照构建器 */
 function createStylePool(styles: Record<string, IStyleData>) {
   const byKey = new Map<string, string>()
   return function intern(style: IStyleData | undefined): string | undefined {
@@ -826,7 +1608,6 @@ function createStylePool(styles: Record<string, IStyleData>) {
   }
 }
 
-/** 剥离杂乱原色，仅保留排版与数字格式，让 Diff 高亮一目了然 */
 function stripToCleanStyle(base: IStyleData | undefined): IStyleData {
   if (!base) return {}
   const clean: IStyleData = {}
@@ -895,7 +1676,6 @@ function remapMerges(
       dropped++
       continue
     }
-    // 检查中间每一行在展示行里是否仍然紧邻连续（没有被插占位行或折叠拆开）
     const expectedSpan = range.endRow - range.startRow
     if (end - start !== expectedSpan) {
       dropped++
@@ -917,13 +1697,86 @@ function remapMerges(
   return { merges: out, dropped }
 }
 
-function buildAddressLabel(colLabel: string, leftRow: number | null, rightRow: number | null): string {
-  if (leftRow !== null && rightRow !== null) {
-    return leftRow === rightRow ? `${colLabel}${leftRow + 1}` : `${colLabel}${leftRow + 1} → ${colLabel}${rightRow + 1}`
+function buildAddressLabel(
+  leftColLabel: string | null,
+  rightColLabel: string | null,
+  leftRow: number | null,
+  rightRow: number | null,
+): string {
+  if (leftRow !== null && rightRow !== null && leftColLabel && rightColLabel) {
+    const leftAddr = `${leftColLabel}${leftRow + 1}`
+    const rightAddr = `${rightColLabel}${rightRow + 1}`
+    return leftAddr === rightAddr ? leftAddr : `${leftAddr} → ${rightAddr}`
   }
-  if (rightRow !== null) return `+ ${colLabel}${rightRow + 1}`
-  if (leftRow !== null) return `- ${colLabel}${leftRow + 1}`
-  return colLabel
+  if (rightRow !== null && rightColLabel) return `+ ${rightColLabel}${rightRow + 1}`
+  if (leftRow !== null && leftColLabel) return `- ${leftColLabel}${leftRow + 1}`
+  return leftColLabel ?? rightColLabel ?? ''
+}
+
+interface RowCellComparison {
+  leftCol: number | null
+  rightCol: number | null
+  leftCell: NormalizedCell
+  rightCell: NormalizedCell
+  kind: DiffKind
+}
+
+function compareRowCells(
+  lr: ExtractedRow | undefined,
+  rr: ExtractedRow | undefined,
+  mapping: ColumnMapping,
+  useColumnMapping: boolean,
+): RowCellComparison[] {
+  const out: RowCellComparison[] = []
+
+  if (!useColumnMapping || !mapping.headerShifted || !lr || !rr) {
+    const cols = new Set<number>()
+    if (lr) for (const c of lr.cells.keys()) cols.add(c)
+    if (rr) for (const c of rr.cells.keys()) cols.add(c)
+    const sortedCols = [...cols].sort((a, b) => a - b)
+
+    for (const col of sortedCols) {
+      const lc = lr?.cells.get(col) ?? EMPTY_NORM
+      const rc = rr?.cells.get(col) ?? EMPTY_NORM
+      const kind = compareNormalizedCells(lc, rc)
+      if (!kind) continue
+      out.push({ leftCol: col, rightCol: col, leftCell: lc, rightCell: rc, kind })
+    }
+    return out
+  }
+
+  // 列发生位移/增删时：按同名表头列映射比对，未映射列分别标为删/增
+  const visitedRight = new Set<number>()
+  const lCols = [...lr.cells.keys()].sort((a, b) => a - b)
+
+  for (const lc of lCols) {
+    const lCell = lr.cells.get(lc)!
+    const rc = mapping.leftToRightCol.get(lc)
+    if (rc !== undefined) {
+      visitedRight.add(rc)
+      const rCell = rr.cells.get(rc) ?? EMPTY_NORM
+      const kind = compareNormalizedCells(lCell, rCell)
+      if (kind) out.push({ leftCol: lc, rightCol: rc, leftCell: lCell, rightCell: rCell, kind })
+    } else if (!lCell.empty) {
+      out.push({ leftCol: lc, rightCol: null, leftCell: lCell, rightCell: EMPTY_NORM, kind: 'deleted' })
+    }
+  }
+
+  const rCols = [...rr.cells.keys()].sort((a, b) => a - b)
+  for (const rc of rCols) {
+    if (visitedRight.has(rc)) continue
+    const rCell = rr.cells.get(rc)!
+    const lc = mapping.rightToLeftCol.get(rc)
+    if (lc !== undefined) {
+      const lCell = lr.cells.get(lc) ?? EMPTY_NORM
+      const kind = compareNormalizedCells(lCell, rCell)
+      if (kind) out.push({ leftCol: lc, rightCol: rc, leftCell: lCell, rightCell: rCell, kind })
+    } else if (!rCell.empty) {
+      out.push({ leftCol: null, rightCol: rc, leftCell: EMPTY_NORM, rightCell: rCell, kind: 'added' })
+    }
+  }
+
+  return out
 }
 
 /** 轻量摘要计算（供后台给所有 Sheet 标签算差异角标，不构建完整 Univer 快照） */
@@ -935,7 +1788,9 @@ export function computeSheetDiffSummary(
   const left = extractSheet(leftWorkbook)
   const right = extractSheet(rightWorkbook)
   const notices: string[] = []
-  const { rows: aligned } = alignRows(left, right, alignMode, notices)
+  const mapping = buildColumnMapping(left, right)
+  const { rows: aligned, effectiveMode } = alignRows(left, right, alignMode, notices, mapping)
+  const useColMap = effectiveMode === 'smart' && mapping.headerShifted
 
   const stats: SheetDiffStats = {
     total: 0,
@@ -956,15 +1811,9 @@ export function computeSheetDiffSummary(
     else if (row.kind === 'deleted') stats.deletedRows++
     else if (row.kind === 'modified') stats.modifiedRows++
 
-    const cols = new Set<number>()
-    if (lr) for (const c of lr.cells.keys()) cols.add(c)
-    if (rr) for (const c of rr.cells.keys()) cols.add(c)
-
-    for (const c of cols) {
-      const kind = compareNormalizedCells(lr?.cells.get(c) ?? EMPTY_NORM, rr?.cells.get(c) ?? EMPTY_NORM)
-      if (!kind) continue
+    for (const cmp of compareRowCells(lr, rr, mapping, useColMap)) {
       stats.total++
-      stats[kind]++
+      stats[cmp.kind]++
     }
   }
 
@@ -972,7 +1821,7 @@ export function computeSheetDiffSummary(
 }
 
 /**
- * 核心比对函数：将左右单表 Univer 快照进行对齐、差异分析、着色与统一尺寸，
+ * 核心比对函数：将左右单表 Univer 快照进行智能行/列对齐、差异分析、着色与统一尺寸，
  * 输出可直接交给左右两个只读 Univer 实例同步渲染的结果。
  */
 export function diffSheetSnapshots(
@@ -985,9 +1834,18 @@ export function diffSheetSnapshots(
   const right = extractSheet(rightWorkbook)
   const notices: string[] = []
 
-  const { rows: aligned, effectiveMode } = alignRows(left, right, options.alignMode, notices)
+  const mapping = buildColumnMapping(left, right)
+  const { rows: aligned, effectiveMode } = alignRows(left, right, options.alignMode, notices, mapping)
+  const useColMap = effectiveMode === 'smart' && mapping.headerShifted
 
-  const displayRows = buildDisplayRows(aligned, options.onlyDiffRows)
+  if (useColMap) {
+    notices.push('检测到表头列存在增删或位置调整，已按列名自动匹配对应列进行比对。')
+  }
+
+  const headerAlignedIdx = mapping.leftHeaderRow >= 0
+    ? aligned.findIndex((r) => r.leftRow === mapping.leftHeaderRow)
+    : 0
+  const displayRows = buildDisplayRows(aligned, options.onlyDiffRows, Math.max(0, headerAlignedIdx))
 
   const stats: SheetDiffStats = {
     total: 0,
@@ -1000,14 +1858,12 @@ export function diffSheetSnapshots(
     modifiedRows: 0,
   }
 
-  // 先统计全量行变更与单元格差异（即使开启了 onlyDiffRows，统计数也始终准确）
   const diffs: CellDiffEntry[] = []
   const cellDiffMap: Record<string, CellDiffEntry> = {}
 
-  // 记录每一展示行上每个发生变更的列（用于在渲染阶段涂色）
-  const rowCellDiffs = new Map<number, Map<number, DiffKind>>()
+  const leftRowCellDiffs = new Map<number, Map<number, DiffKind>>()
+  const rightRowCellDiffs = new Map<number, Map<number, DiffKind>>()
 
-  // 建立 原始行 -> 展示行 映射（用于合并单元格重映射）
   const leftOrigToDisplay = new Map<number, number>()
   const rightOrigToDisplay = new Map<number, number>()
   for (let dRow = 0; dRow < displayRows.length; dRow++) {
@@ -1025,46 +1881,60 @@ export function diffSheetSnapshots(
 
     const lr = meta.leftRow !== null ? left.rows[meta.leftRow] : undefined
     const rr = meta.rightRow !== null ? right.rows[meta.rightRow] : undefined
-    const cols = new Set<number>()
-    if (lr) for (const c of lr.cells.keys()) cols.add(c)
-    if (rr) for (const c of rr.cells.keys()) cols.add(c)
-    const sortedCols = [...cols].sort((a, b) => a - b)
+    const comparisons = compareRowCells(lr, rr, mapping, useColMap)
 
-    let colDiffMap: Map<number, DiffKind> | undefined
-    for (const col of sortedCols) {
-      const lc = lr?.cells.get(col) ?? EMPTY_NORM
-      const rc = rr?.cells.get(col) ?? EMPTY_NORM
-      const kind = compareNormalizedCells(lc, rc)
-      if (!kind) continue
+    let lDiffMap: Map<number, DiffKind> | undefined
+    let rDiffMap: Map<number, DiffKind> | undefined
 
+    for (const cmp of comparisons) {
       stats.total++
-      stats[kind]++
+      stats[cmp.kind]++
 
-      if (!colDiffMap) {
-        colDiffMap = new Map()
-        rowCellDiffs.set(dRow, colDiffMap)
+      if (cmp.leftCol !== null) {
+        if (!lDiffMap) {
+          lDiffMap = new Map()
+          leftRowCellDiffs.set(dRow, lDiffMap)
+        }
+        lDiffMap.set(cmp.leftCol, cmp.kind)
       }
-      colDiffMap.set(col, kind)
+      if (cmp.rightCol !== null) {
+        if (!rDiffMap) {
+          rDiffMap = new Map()
+          rightRowCellDiffs.set(dRow, rDiffMap)
+        }
+        rDiffMap.set(cmp.rightCol, cmp.kind)
+      }
 
       if (diffs.length < MAX_DIFF_ENTRIES) {
-        const colLbl = columnLabel(col)
+        const primaryCol = cmp.rightCol ?? cmp.leftCol ?? 0
+        const leftLbl = cmp.leftCol !== null ? columnLabel(cmp.leftCol) : null
+        const rightLbl = cmp.rightCol !== null ? columnLabel(cmp.rightCol) : null
         const entry: CellDiffEntry = {
-          id: `${dRow}:${col}`,
-          kind,
+          id: `${dRow}:${cmp.leftCol ?? ''}:${cmp.rightCol ?? ''}`,
+          kind: cmp.kind,
           displayRow: dRow,
-          col,
+          col: primaryCol,
+          leftCol: cmp.leftCol,
+          rightCol: cmp.rightCol,
           leftRow: meta.leftRow,
           rightRow: meta.rightRow,
-          colLabel: colLbl,
-          addressLabel: buildAddressLabel(colLbl, meta.leftRow, meta.rightRow),
-          beforeValue: lc.displayText,
-          afterValue: rc.displayText,
-          beforeFormula: lc.formula,
-          afterFormula: rc.formula,
+          colLabel: rightLbl ?? leftLbl ?? columnLabel(primaryCol),
+          addressLabel: buildAddressLabel(leftLbl, rightLbl, meta.leftRow, meta.rightRow),
+          beforeValue: cmp.leftCell.displayText,
+          afterValue: cmp.rightCell.displayText,
+          beforeFormula: cmp.leftCell.formula,
+          afterFormula: cmp.rightCell.formula,
           rowKind: meta.kind,
         }
         diffs.push(entry)
-        cellDiffMap[entry.id] = entry
+        if (cmp.leftCol !== null) {
+          cellDiffMap[`L:${dRow}:${cmp.leftCol}`] = entry
+          cellDiffMap[`${dRow}:${cmp.leftCol}`] = entry
+        }
+        if (cmp.rightCol !== null) {
+          cellDiffMap[`R:${dRow}:${cmp.rightCol}`] = entry
+          cellDiffMap[`${dRow}:${cmp.rightCol}`] = entry
+        }
       } else {
         stats.truncated = true
       }
@@ -1098,14 +1968,12 @@ export function diffSheetSnapshots(
     right.sheet?.defaultColumnWidth ?? 72,
   )
 
-  // 统一列宽（确保两边横向滚动严格齐平）
   for (let c = 0; c < columnCount; c++) {
     const lw = left.sheet?.columnData?.[c]?.w
     const rw = right.sheet?.columnData?.[c]?.w
     const w = lw !== undefined && rw !== undefined ? Math.max(lw, rw) : (lw ?? rw)
     const lhd = left.sheet?.columnData?.[c]?.hd
     const rhd = right.sheet?.columnData?.[c]?.hd
-    // 任一边显示则两边都显示，防止看不到被取消隐藏的列
     const hd = lhd === 1 && rhd === 1 ? 1 : 0
     if (w !== undefined || hd) {
       const info: Partial<IColumnData> = {}
@@ -1141,7 +2009,6 @@ export function diffSheetSnapshots(
       continue
     }
 
-    // 统一行高（两侧取最大，避免换行导致纵轴错位）
     const lh = meta.leftRow !== null ? left.sheet?.rowData?.[meta.leftRow]?.h : undefined
     const rh = meta.rightRow !== null ? right.sheet?.rowData?.[meta.rightRow]?.h : undefined
     const unifiedH = lh !== undefined && rh !== undefined ? Math.max(lh, rh) : (lh ?? rh)
@@ -1150,7 +2017,8 @@ export function diffSheetSnapshots(
       rightRowData[dRow] = { h: unifiedH }
     }
 
-    const colDiffs = rowCellDiffs.get(dRow)
+    const lColDiffs = leftRowCellDiffs.get(dRow)
+    const rColDiffs = rightRowCellDiffs.get(dRow)
     const isLeftPlaceholder = meta.leftRow === null
     const isRightPlaceholder = meta.rightRow === null
     const lSrcRow = meta.leftRow !== null ? leftSrcCells[meta.leftRow] : undefined
@@ -1166,7 +2034,6 @@ export function diffSheetSnapshots(
       for (let c = 0; c < bandCols; c++) rOutRow[c] = { s: placeholderStyleRight }
     }
 
-    // 整行新增或删除时，为整行铺一层极淡色带，提升扫视效率
     if (!isLeftPlaceholder && meta.kind === 'deleted') {
       const bandStyle = internLeft(composeCellStyle(undefined, 'row-deleted', options.preserveStyles, false))
       for (let c = 0; c < bandCols; c++) lOutRow[c] = { s: bandStyle }
@@ -1176,22 +2043,17 @@ export function diffSheetSnapshots(
       for (let c = 0; c < bandCols; c++) rOutRow[c] = { s: bandStyle }
     }
 
-    // 收集需要写入的列（原有单元格 + 差异列）
-    const writeCols = new Set<number>()
-    if (lSrcRow) for (const cKey of Object.keys(lSrcRow)) writeCols.add(Number(cKey))
-    if (rSrcRow) for (const cKey of Object.keys(rSrcRow)) writeCols.add(Number(cKey))
-    if (colDiffs) for (const c of colDiffs.keys()) writeCols.add(c)
+    const leftWriteCols = new Set<number>()
+    if (lSrcRow) for (const cKey of Object.keys(lSrcRow)) leftWriteCols.add(Number(cKey))
+    if (lColDiffs) for (const c of lColDiffs.keys()) leftWriteCols.add(c)
 
-    for (const c of writeCols) {
-      if (!Number.isInteger(c) || c < 0) continue
-      const diffKind = colDiffs?.get(c) ?? null
-
-      // ---- 左侧单元格 ----
-      if (!isLeftPlaceholder) {
+    if (!isLeftPlaceholder) {
+      for (const c of leftWriteCols) {
+        if (!Number.isInteger(c) || c < 0) continue
+        const diffKind = lColDiffs?.get(c) ?? null
         const src = lSrcRow?.[c]
         const formula = extractFormula(src)
         const baseStyle = resolveStyle(left.workbook, src?.s)
-        // 右侧新增单元格在左侧显示极淡提示，其余保留对应 Diff 色
         const highlight: DiffKind | 'row-deleted' | null = diffKind === 'added'
           ? null
           : diffKind ?? (meta.kind === 'deleted' ? 'row-deleted' : null)
@@ -1211,13 +2073,19 @@ export function diffSheetSnapshots(
           lOutRow[c] = outCell
         }
       }
+    }
 
-      // ---- 右侧单元格 ----
-      if (!isRightPlaceholder) {
+    const rightWriteCols = new Set<number>()
+    if (rSrcRow) for (const cKey of Object.keys(rSrcRow)) rightWriteCols.add(Number(cKey))
+    if (rColDiffs) for (const c of rColDiffs.keys()) rightWriteCols.add(c)
+
+    if (!isRightPlaceholder) {
+      for (const c of rightWriteCols) {
+        if (!Number.isInteger(c) || c < 0) continue
+        const diffKind = rColDiffs?.get(c) ?? null
         const src = rSrcRow?.[c]
         const formula = extractFormula(src)
         const baseStyle = resolveStyle(right.workbook, src?.s)
-        // 左侧被删单元格在右侧不强行覆盖非空，若为空则涂淡红提示此处被清空
         const highlight: DiffKind | 'row-added' | null = diffKind ?? (meta.kind === 'added' ? 'row-added' : null)
         const showFormula = Boolean(options.showFormulas && formula)
         const styleId = internRight(composeCellStyle(baseStyle, highlight, options.preserveStyles, showFormula))
@@ -1241,7 +2109,6 @@ export function diffSheetSnapshots(
     if (Object.keys(rOutRow).length) rightCellData[dRow] = rOutRow
   }
 
-  // 合并单元格重映射（插占位行或折叠行时安全处理）
   const isLeftIdentity = !options.onlyDiffRows && displayRows.every((r, idx) => r.leftRow === idx)
   const isRightIdentity = !options.onlyDiffRows && displayRows.every((r, idx) => r.rightRow === idx)
   const leftMerges = remapMerges(left.sheet?.mergeData, leftOrigToDisplay, isLeftIdentity)
@@ -1250,7 +2117,6 @@ export function diffSheetSnapshots(
     notices.push('部分跨行合并单元格在行对齐或折叠模式下已自动展开显示；如需查看原始合并效果，可切换为「按坐标对齐」。')
   }
 
-  // 为折叠提示行横向合并前几列，避免省略提示文字在窄 A 列被截断
   const foldEndCol = Math.min(Math.max(bandCols - 1, 0), 7)
   if (foldEndCol > 0) {
     for (let dRow = 0; dRow < displayRows.length; dRow++) {
@@ -1262,7 +2128,6 @@ export function diffSheetSnapshots(
     }
   }
 
-  // 统一冻结设置：仅当两端结构对齐且前 ySplit 行全部保持未变位置时保留冻结，避免两侧冻结错位
   const baseFreeze = left.sheet?.freeze ?? right.sheet?.freeze
   let freeze = { xSplit: 0, ySplit: 0, startRow: -1, startColumn: -1 }
   if (baseFreeze && (baseFreeze.xSplit > 0 || baseFreeze.ySplit > 0)) {

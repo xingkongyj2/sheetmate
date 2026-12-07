@@ -16,12 +16,17 @@ function Invoke-Step([string]$Command, [string[]]$Arguments) {
 }
 
 function Test-StaticFrontend([string]$Dir) {
-    $index = Join-Path $Dir 'index.html'
-    $assets = Join-Path $Dir 'assets'
-    if (-not (Test-Path -LiteralPath $index -PathType Leaf)) { return $false }
-    if ((Get-Item -LiteralPath $index).Length -le 0) { return $false }
-    if (-not (Test-Path -LiteralPath $assets -PathType Container)) { return $false }
-    return [bool](Get-ChildItem -LiteralPath $assets -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($Dir)) { return $false }
+    try {
+        $index = Join-Path $Dir 'index.html'
+        $assets = Join-Path $Dir 'assets'
+        if (-not (Test-Path -LiteralPath $index -PathType Leaf)) { return $false }
+        if ((Get-Item -LiteralPath $index).Length -le 0) { return $false }
+        if (-not (Test-Path -LiteralPath $assets -PathType Container)) { return $false }
+        return @(Get-ChildItem -LiteralPath $assets -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
+    } catch {
+        return $false
+    }
 }
 
 try {
@@ -35,9 +40,10 @@ try {
 
     # 与后端一致：环境变量 > 根目录 .env > backend/.env；PORT 空值使用 8000。
     function Get-EnvSetting([string]$Name) {
-        if (Test-Path "Env:$Name") {
-            $value = ([string](Get-Item "Env:$Name").Value).Trim()
-            if ($value -match '^"([^"]*)"$' -or $value -match "^'([^']*)'$") {
+        $envVal = [System.Environment]::GetEnvironmentVariable($Name)
+        if ($null -ne $envVal) {
+            $value = $envVal.Trim()
+            if ($value -match '^"([^"]*)"$' -or $value -match '^''([^'']*)''$') {
                 $value = $Matches[1].Trim()
             }
             return $value
@@ -48,6 +54,7 @@ try {
         foreach ($file in @((Join-Path $root '.env'), (Join-Path $root 'backend\.env'))) {
             if ($found -or -not (Test-Path -LiteralPath $file)) { continue }
             foreach ($line in Get-Content -LiteralPath $file -Encoding UTF8) {
+                if ($null -eq $line) { continue }
                 if ($line -match $pattern) {
                     $found = $true
                     $value = $Matches[1]
@@ -55,7 +62,7 @@ try {
             }
         }
         if (-not $found) { return '' }
-        if ($value -match '^"([^"]*)"\s*(?:#.*)?$' -or $value -match "^'([^']*)'\s*(?:#.*)?$") {
+        if ($value -match '^"([^"]*)"\s*(?:#.*)?$' -or $value -match '^''([^'']*)''\s*(?:#.*)?$') {
             $value = $Matches[1]
         } else {
             $value = ([string]$value -replace '(?:^|\s)#.*$', '').Trim()
@@ -102,44 +109,52 @@ try {
     if (-not $pipReady) { Invoke-Step $python @('-m', 'ensurepip', '--upgrade') }
     Invoke-Step $python @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', (Join-Path $backend 'requirements.txt'))
     # 优先使用已编译的前端静态文件；没有时才安装依赖并自行编译前端。
-    $defaultFrontendDist = Join-Path $root 'frontend\dist'
+    $defaultFrontendDist = [System.IO.Path]::GetFullPath((Join-Path $root 'frontend\dist'))
     $configuredFrontendDist = Get-EnvSetting 'FRONTEND_DIST'
     $resolvedFrontendDist = ''
     if (-not [string]::IsNullOrWhiteSpace($configuredFrontendDist)) {
-        if ([System.IO.Path]::IsPathRooted($configuredFrontendDist)) {
-            if (Test-StaticFrontend $configuredFrontendDist) {
-                $resolvedFrontendDist = $configuredFrontendDist
+        try {
+            if ([System.IO.Path]::IsPathRooted($configuredFrontendDist)) {
+                $absCandidate = [System.IO.Path]::GetFullPath($configuredFrontendDist)
+                if (Test-StaticFrontend $absCandidate) {
+                    $resolvedFrontendDist = $absCandidate
+                }
+            } else {
+                $backendCandidate = [System.IO.Path]::GetFullPath((Join-Path $backend $configuredFrontendDist))
+                $rootCandidate = [System.IO.Path]::GetFullPath((Join-Path $root $configuredFrontendDist))
+                if (Test-StaticFrontend $backendCandidate) {
+                    $resolvedFrontendDist = $backendCandidate
+                } elseif (Test-StaticFrontend $rootCandidate) {
+                    $resolvedFrontendDist = $rootCandidate
+                }
             }
-        } else {
-            $backendCandidate = Join-Path $backend $configuredFrontendDist
-            $rootCandidate = Join-Path $root $configuredFrontendDist
-            if (Test-StaticFrontend $backendCandidate) {
-                $resolvedFrontendDist = $backendCandidate
-            } elseif (Test-StaticFrontend $rootCandidate) {
-                $resolvedFrontendDist = $rootCandidate
-            }
+        } catch {
+            $resolvedFrontendDist = ''
         }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($resolvedFrontendDist)) {
-        Write-Host "检测到已编译的前端静态文件（$resolvedFrontendDist），直接使用静态文件启动（跳过前端编译）。"
+        Write-Host "检测到已编译的前端静态文件（$($resolvedFrontendDist)），直接使用静态文件启动（跳过前端编译）。"
         $env:FRONTEND_DIST = $resolvedFrontendDist
     } elseif (Test-StaticFrontend $defaultFrontendDist) {
         if (-not [string]::IsNullOrWhiteSpace($configuredFrontendDist)) {
-            Write-Host "未在 FRONTEND_DIST（$configuredFrontendDist）找到已编译的前端静态文件，改用 $defaultFrontendDist 启动（跳过前端编译）。"
+            Write-Host "未在 FRONTEND_DIST（$($configuredFrontendDist)）找到已编译的前端静态文件，改用 $($defaultFrontendDist) 启动（跳过前端编译）。"
         } else {
-            Write-Host "检测到已编译的前端静态文件（$defaultFrontendDist），直接使用静态文件启动（跳过前端编译）。"
+            Write-Host "检测到已编译的前端静态文件（$($defaultFrontendDist)），直接使用静态文件启动（跳过前端编译）。"
         }
         $env:FRONTEND_DIST = $defaultFrontendDist
     } else {
         if (-not [string]::IsNullOrWhiteSpace($configuredFrontendDist)) {
-            Write-Host "未在 FRONTEND_DIST（$configuredFrontendDist）或 frontend\dist 找到已编译的前端静态文件，开始自行编译前端…"
+            Write-Host "未在 FRONTEND_DIST（$($configuredFrontendDist)）或 frontend\dist 找到已编译的前端静态文件，开始自行编译前端…"
         } else {
-            Write-Host "未找到已编译的前端静态文件（$defaultFrontendDist），开始自行编译前端…"
+            Write-Host "未找到已编译的前端静态文件（$($defaultFrontendDist)），开始自行编译前端…"
         }
         $nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $nodeCmd) { throw '请先安装 Node.js 20+。' }
         $npmCmd = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $npmCmd) {
+            $npmCmd = Get-Command npm -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.cmd', '.exe', '.bat') } | Select-Object -First 1
+        }
         if (-not $npmCmd) { throw '未找到 npm，请检查 Node.js 安装。' }
         Set-Location -LiteralPath (Join-Path $root 'frontend')
         Write-Host '安装前端依赖…'
@@ -147,7 +162,7 @@ try {
         Write-Host '构建前端…'
         Invoke-Step $npmCmd.Source @('run', 'build')
         if (-not (Test-StaticFrontend $defaultFrontendDist)) {
-            throw "前端构建完成，但未在 $defaultFrontendDist 找到有效的静态文件（index.html 和 assets）。"
+            throw "前端构建完成，但未在 $($defaultFrontendDist) 找到有效的静态文件（index.html 和 assets）。"
         }
         $env:FRONTEND_DIST = $defaultFrontendDist
     }

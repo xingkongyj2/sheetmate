@@ -208,27 +208,33 @@ async function downloadZip() {
 
     <!-- 打开后的文件夹内容 -->
     <div v-if="opened" class="output-folder-body" data-testid="output-folder-body">
-      <div v-if="files.length > 6" class="output-folder-toolbar flex items-center gap-2">
-        <div class="relative min-w-0 flex-1">
-          <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint" aria-hidden="true" />
+      <div v-if="files.length > 3" class="output-folder-toolbar">
+        <label class="output-folder-search group/search">
+          <Search class="size-3.5 shrink-0 text-faint transition-colors group-focus-within/search:text-ink/70" aria-hidden="true" />
           <input
             v-model="query"
             type="text"
-            class="input input-sm w-full rounded-lg pl-8 pr-7 text-xs"
-            :placeholder="`在 ${files.length} 个文件中筛选…`"
+            class="min-w-0 flex-1 bg-transparent text-xs text-ink outline-none placeholder:text-faint"
+            :placeholder="`搜索 ${files.length} 个文件…`"
             :aria-label="`筛选 ${name} 内的文件`"
+            @keydown.esc.stop="query = ''"
           />
+          <span
+            v-if="query.trim()"
+            class="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-none tabular-nums"
+            :class="filteredFiles.length ? 'bg-black/[0.05] text-mute' : 'bg-error/10 text-error'"
+          >{{ filteredFiles.length }}/{{ files.length }}</span>
           <button
             v-if="query"
             type="button"
-            class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-faint hover:text-ink"
+            class="flex size-5 shrink-0 items-center justify-center rounded-md text-faint transition hover:bg-black/[0.06] hover:text-ink"
+            title="清空搜索"
             aria-label="清空筛选"
-            @click="query = ''"
+            @click.prevent="query = ''"
           >
-            <X class="size-3.5" />
+            <X class="size-3" />
           </button>
-        </div>
-        <span v-if="query.trim()" class="shrink-0 text-[11px] tabular-nums text-faint">{{ filteredFiles.length }}/{{ files.length }}</span>
+        </label>
       </div>
 
       <ul v-if="filteredFiles.length" class="output-folder-list max-h-[360px] divide-y divide-[#f2f1ee] overflow-y-auto" role="list">
@@ -301,7 +307,10 @@ async function downloadZip() {
           </div>
         </li>
       </ul>
-      <p v-else class="py-5 text-center text-xs text-faint">没有找到匹配「{{ query.trim() }}」的文件</p>
+      <div v-else class="flex flex-col items-center gap-1.5 py-6 text-center">
+        <p class="text-xs text-faint">没有找到匹配「{{ query.trim() }}」的文件</p>
+        <button type="button" class="text-xs font-medium text-mute underline-offset-4 transition hover:text-ink hover:underline" @click="query = ''">清空搜索</button>
+      </div>
     </div>
   </div>
 </template>
@@ -344,7 +353,36 @@ async function downloadZip() {
   padding: 0.5rem 0.625rem 0.625rem;
 }
 .output-folder--row .output-folder-toolbar {
-  margin-bottom: 0.375rem;
+  margin-bottom: 0.5rem;
+}
+
+.output-folder-search {
+  display: flex;
+  height: 32px;
+  width: 100%;
+  min-width: 0;
+  cursor: text;
+  align-items: center;
+  gap: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--color-line) 90%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-paper) 75%, #fff);
+  padding: 0 0.5rem 0 0.625rem;
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+.output-folder-search:hover {
+  border-color: color-mix(in srgb, var(--color-ink) 18%, transparent);
+  background: color-mix(in srgb, var(--color-paper) 55%, #fff);
+}
+.output-folder-search:focus-within {
+  border-color: color-mix(in srgb, var(--color-ink) 32%, transparent);
+  background: #fff;
+  box-shadow: 0 0 0 3px rgb(11 11 12 / 0.045);
+}
+.output-folder--compact .output-folder-search {
+  height: 30px;
+  border-radius: 9px;
+  padding: 0 0.375rem 0 0.5rem;
 }
 
 /* card 风格：聊天交付、流程概览、运行详情等卡片内 */
@@ -369,7 +407,7 @@ async function downloadZip() {
   padding: 0.5rem 0.75rem 0.625rem;
 }
 .output-folder--card .output-folder-toolbar {
-  margin-bottom: 0.375rem;
+  margin-bottom: 0.5rem;
 }
 
 /* compact 风格：右侧工作区面板、流程图右侧检查器等窄面板 */
@@ -394,6 +432,6 @@ async function downloadZip() {
   padding: 0.375rem 0.5rem 0.5rem;
 }
 .output-folder--compact .output-folder-toolbar {
-  margin-bottom: 0.375rem;
+  margin-bottom: 0.4375rem;
 }
 </style>
