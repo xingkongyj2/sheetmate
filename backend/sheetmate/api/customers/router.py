@@ -97,7 +97,10 @@ async def upload_customer_file(customer_id: str, background: BackgroundTasks, fi
     if not for_run and recipe:
         file_service.retain_for_recipe(db, record, customer_id, recipe.recipe_id)
     db.commit()   # 后台识别要读到刚保存的文件
-    background.add_task(privacy_service.identify_uploaded, record.id)   # 上传后自动识别敏感列，对话时直接用结果
+    if not for_run:
+        # 仅用于单次流程重跑的临时文件不抢占后台脱敏队列，避免阻塞本机重跑或原地改写文件；
+        # 若后续触发 AI 逻辑步骤、自动修复或在线查看，会按需自动完成脱敏。
+        background.add_task(privacy_service.identify_uploaded, record.id)   # 上传后自动识别敏感列，对话时直接用结果
     return {"ok": True, "file": file_service.file_dict(record)}
 
 

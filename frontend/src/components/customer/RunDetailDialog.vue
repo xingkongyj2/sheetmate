@@ -3,12 +3,13 @@
  * 一次运行的执行详情：顶部状态卡（含报错/异常提示）→ 输出文件（查看/下载）→ 处理节点（可点开单步详情或重跑）
  * → 输入文件。全部校验通过时不展示校验明细，仅在存在异常时突出提示。
  */
-import { Check, ChevronRight, CircleX, Download, Eye, FileArchive, FileSpreadsheet, LoaderCircle, Sheet, TriangleAlert, X } from '@lucide/vue'
+import { Check, ChevronRight, CircleX, Download, Eye, FileArchive, FileSpreadsheet, LoaderCircle, Sheet, Square, SquareArrowOutUpRight, Trash2, TriangleAlert, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { fileApi, runApi } from '@/api'
 import { errorText } from '@/api/http'
-import type { RunDetail, StepReport } from '@/api/types'
+import type { StreamHandle } from '@/api/sse'
+import type { AgentEvent, RunDetail, RunLiveState, StepReport } from '@/api/types'
 import MascotLoader from '@/components/brand/MascotLoader.vue'
 import RecipeIcon from '@/components/brand/RecipeIcon.vue'
 import RunStatusMascot from '@/components/brand/RunStatusMascot.vue'
@@ -20,39 +21,224 @@ import { duration, type UiMessage } from '@/composables/chatModel'
 import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD, runDeliveryFiles } from '@/composables/deliveryFiles'
 import { readExecutionState } from '@/composables/executionStatus'
 import { isArchiveFile } from '@/composables/filePresentation'
+import { useConfirm } from '@/composables/useConfirm'
 import { useFilePreview } from '@/composables/useFilePreview'
 import { useToast } from '@/composables/useToast'
 
 const props = defineProps<{ runId: string; sequence?: number; elevated?: boolean }>()
 const emit = defineEmits<{ close: []; changed: [] }>()
 const toast = useToast()
+const { confirmDelete } = useConfirm()
 
 const run = ref<RunDetail | null>(null)
+const live = ref<RunLiveState | null>(null)
+const liveMessage = ref('')
+const liveSteps = ref<StepReport[]>([])
 const activeRunId = ref(props.runId)
 const selected = ref<StepReport | null>(null)
 const rerunning = ref(false)
+const stopping = ref(false)
 const log = ref<string[]>([])
+const nowTick = ref(Date.now())
 const openFilePreview = useFilePreview()
 let loadVersion = 0
 let mounted = true
-onBeforeUnmount(() => { mounted = false; loadVersion++ })
+let streamHandle: StreamHandle | null = null
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let tickTimer: ReturnType<typeof setInterval> | undefined
 
-async function load() {
+const isLiveRunning = computed(() => run.value?.status === 'running' || Boolean(live.value?.running))
+
+function stopLiveStream() {
+  if (reconnectTimer !== undefined) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = undefined
+  }
+  streamHandle?.abort()
+  streamHandle = null
+}
+
+function formatClock(ms: number) {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+function hydrateLive(snapshot: RunLiveState | null | undefined) {
+  live.value = snapshot ?? null
+  if (!snapshot) return
+  if (snapshot.stage_message) liveMessage.value = snapshot.stage_message
+  if (snapshot.steps?.length) {
+    liveSteps.value = snapshot.steps.map((s) => ({
+      step_id: Number(s.step_id ?? 0),
+      name: String(s.name ?? ''),
+      formula: String(s.formula ?? ''),
+      kind: s.kind,
+      formula_name: String(s.formula_name ?? s.formula ?? ''),
+      formula_kind: s.formula_kind,
+      description: String(s.description ?? ''),
+      status: (s.status || 'pending') as StepReport['status'],
+      output: String(s.output ?? ''),
+      duration_ms: Number(s.duration_ms ?? 0),
+      rows_out: s.rows_out,
+      warnings: s.warnings,
+      error: s.error,
+    }))
+  }
+}
+
+function handleLiveEvent(event: AgentEvent) {
+  if (event.type === 'stream_snapshot' && Array.isArray(event.events)) {
+    for (const inner of event.events as AgentEvent[]) handleLiveEvent(inner)
+    return
+  }
+  const find = (id: number) => liveSteps.value.find((s) => s.step_id === id)
+  if (event.type === 'run_stage' && event.message) {
+    liveMessage.value = String(event.message)
+  } else if (event.type === 'activity' && event.text) {
+    liveMessage.value = String(event.text)
+  } else if (event.type === 'recipe_step_progress') {
+    if (event.phase === 'validating_outputs' && event.total) {
+      liveMessage.value = `脚本已完成，正在校验输出文件（${event.done}/${event.total}）…`
+    } else if (event.output_file_count) {
+      liveMessage.value = `正在处理「${event.name || `第 ${event.step_id} 步`}」（已生成 ${event.output_file_count} 个文件）…`
+    }
+  } else if (event.type === 'run_created' && Array.isArray(event.steps) && !liveSteps.value.length) {
+    liveSteps.value = event.steps.map((s: Record<string, unknown>) => ({
+      step_id: Number(s.step_id ?? s.id ?? 0),
+      name: String(s.name ?? ''),
+      formula: String(s.formula ?? ''),
+      kind: s.kind as StepReport['kind'],
+      formula_name: String(s.formula_name ?? s.formula ?? ''),
+      description: String(s.description ?? ''),
+      status: 'pending' as StepReport['status'],
+      output: String(s.output ?? ''),
+      duration_ms: 0,
+    }))
+  } else if (event.type === 'recipe_step_start') {
+    const sid = Number(event.step_id ?? 0)
+    liveMessage.value = `正在处理第 ${sid} 步「${event.name || ''}」…`
+    const target = find(sid)
+    if (target) target.status = 'running' as StepReport['status']
+  } else if (event.type === 'recipe_step_error') {
+    const target = find(Number(event.step_id ?? 0))
+    if (target) {
+      target.status = 'repairing' as StepReport['status']
+      target.error = String(event.error ?? '')
+    }
+  } else if (event.type === 'recipe_repair' && event.status === 'trying') {
+    liveMessage.value = `第 ${event.step_id} 步出错，正在自动修复（第 ${event.attempt ?? 1} 次）…`
+  } else if (event.type === 'recipe_step_done') {
+    const sid = Number(event.step_id ?? 0)
+    const report = event as unknown as StepReport
+    const idx = liveSteps.value.findIndex((s) => s.step_id === sid)
+    if (idx >= 0) liveSteps.value.splice(idx, 1, report)
+    else liveSteps.value.push(report)
+  } else if (event.type === 'done') {
+    stopLiveStream()
+    void load().then(() => emit('changed'))
+  }
+}
+
+function connectLive(runId: string, lastEventId?: string | null) {
+  stopLiveStream()
+  const handle = runApi.events(runId, handleLiveEvent, lastEventId)
+  streamHandle = handle
+  void handle.done
+    .then(() => {
+      if (!mounted || streamHandle !== handle) return
+      streamHandle = null
+      void load().then(() => emit('changed'))
+    })
+    .catch(() => {
+      if (!mounted || streamHandle !== handle) return
+      streamHandle = null
+      reconnectTimer = setTimeout(() => {
+        if (!mounted || activeRunId.value !== runId) return
+        void load(handle.getLastEventId())
+      }, 2000)
+    })
+}
+
+async function stopRun() {
+  if (stopping.value || !run.value) return
+  stopping.value = true
+  try {
+    await runApi.stop(run.value.run_id)
+    toast.success('已发送停止指令')
+    await load()
+    emit('changed')
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    stopping.value = false
+  }
+}
+
+async function removeRun() {
+  if (!run.value || isLiveRunning.value) return
+  const runId = run.value.run_id
+  const targetName = props.sequence
+    ? `${run.value.recipe_name ? `${run.value.recipe_name} · ` : ''}第 ${props.sequence} 次执行`
+    : (run.value.recipe_name || runId)
+  const desc = outputFiles.value.length
+    ? `本次执行产生的 ${outputFiles.value.length} 个输出文件和中间数据也会一起清理，客户原文件不受影响。此操作无法撤销。`
+    : '本次运行的记录和中间数据会被删除，客户原文件不受影响。此操作无法撤销。'
+  if (!await confirmDelete({
+    title: '删除这条运行记录？',
+    target: targetName,
+    description: desc,
+    confirmText: '删除记录',
+    action: () => runApi.remove(runId),
+  })) return
+  stopLiveStream()
+  toast.success('已删除运行记录')
+  emit('changed')
+  emit('close')
+}
+
+onBeforeUnmount(() => {
+  mounted = false
+  loadVersion++
+  stopLiveStream()
+  if (tickTimer !== undefined) clearInterval(tickTimer)
+})
+
+async function load(resumeEventId?: string | null) {
   const version = ++loadVersion
   const runId = activeRunId.value
   try {
     const data = await runApi.get(runId)
     if (!mounted || version !== loadVersion || activeRunId.value !== runId) return
     run.value = data.run
+    if (data.run.status === 'running' || data.live?.running) {
+      hydrateLive(data.live)
+      if (!streamHandle) connectLive(runId, resumeEventId)
+    } else {
+      live.value = null
+      liveMessage.value = ''
+      liveSteps.value = []
+      stopLiveStream()
+    }
   } catch (err) {
     if (mounted && version === loadVersion) toast.error(errorText(err))
   }
 }
-onMounted(load)
+onMounted(() => {
+  void load()
+  tickTimer = setInterval(() => {
+    if (isLiveRunning.value) nowTick.value = Date.now()
+  }, 1000)
+})
 watch(() => props.runId, (id) => {
+  stopLiveStream()
   activeRunId.value = id
   selected.value = null
   run.value = null
+  live.value = null
+  liveMessage.value = ''
+  liveSteps.value = []
   void load()
 })
 
@@ -83,17 +269,20 @@ const STEP_STATUS_TEXT: Record<string, string> = {
   warning: '有提示',
   failed: '失败',
 }
-const steps = computed(() => (run.value?.steps ?? []).filter((step) => step.step_id).map((step) => {
-  const stepChecks = step.checks ?? []
-  const failed = stepChecks.filter((check) => !check.ok)
-  const status = step.status || 'success'
-  return {
-    step,
-    status,
-    statusText: STEP_STATUS_TEXT[status] ?? status,
-    failed,
-  }
-}))
+const steps = computed(() => {
+  const source = (isLiveRunning.value && liveSteps.value.length) ? liveSteps.value : (run.value?.steps ?? [])
+  return source.filter((step) => step.step_id).map((step) => {
+    const stepChecks = step.checks ?? []
+    const failed = stepChecks.filter((check) => !check.ok)
+    const status: string = step.status || 'success'
+    return {
+      step,
+      status,
+      statusText: STEP_STATUS_TEXT[status] ?? status,
+      failed,
+    }
+  })
+})
 const outputFiles = computed(() => runDeliveryFiles(run.value))
 const outputFolderItems = computed(() => outputFiles.value.map((file) => ({
   file_id: file.id,
@@ -119,8 +308,11 @@ const banner = computed<{ tone: BannerTone; title: string; desc: string }>(() =>
   const current = run.value
   if (!current) return { tone: 'running', title: '', desc: '' }
   const status = current.status
-  if (status === 'running') {
-    return { tone: 'running', title: '正在执行…', desc: steps.value.length ? `共 ${steps.value.length} 个处理节点` : '' }
+  if (status === 'running' || isLiveRunning.value) {
+    const startMs = new Date(current.created_at).getTime()
+    const elapsed = Number.isNaN(startMs) ? '' : `已耗时 ${formatClock(Math.max(0, nowTick.value - startMs))}`
+    const descParts = [liveMessage.value || (steps.value.length ? `共 ${steps.value.length} 个处理节点` : ''), elapsed].filter(Boolean)
+    return { tone: 'running', title: '正在执行…', desc: descParts.join(' · ') }
   }
   if (['failed', 'escalated'].includes(status)) {
     const failedStep = steps.value.find((item) => item.status === 'failed')
@@ -210,6 +402,37 @@ async function rerun(step: StepReport, params: Record<string, unknown>) {
             <div class="text-[15px] font-semibold leading-snug text-ink">{{ banner.title }}</div>
             <p v-if="banner.desc" class="mt-0.5 text-xs leading-5 text-mute">{{ banner.desc }}</p>
           </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              v-if="isLiveRunning"
+              type="button"
+              class="btn-line h-8 gap-1 border-error/25 px-2.5 py-0 text-xs text-error hover:bg-error/5"
+              :disabled="stopping"
+              @click="stopRun"
+            >
+              <LoaderCircle v-if="stopping" class="size-3.5 animate-spin" />
+              <Square v-else class="size-3 fill-current" />停止
+            </button>
+            <RouterLink
+              :to="{ name: 'run-detail', params: { runId: activeRunId } }"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn-line h-8 gap-1.5 px-3 py-0 text-xs"
+              title="在新标签页查看完整执行过程、实时日志与阶段耗时"
+            >
+              查看详情<SquareArrowOutUpRight class="size-3.5 text-mute" />
+            </RouterLink>
+            <button
+              v-if="!isLiveRunning"
+              type="button"
+              class="icon-btn size-8 hover:text-error"
+              title="删除这条运行记录"
+              aria-label="删除这条运行记录"
+              @click="removeRun"
+            >
+              <Trash2 class="size-4" />
+            </button>
+          </div>
         </div>
 
         <!-- 快捷结果文件：>3 个汇聚为可打开文件夹 + 一键打包下载；<=3 个直接展示 -->
@@ -294,7 +517,8 @@ async function rerun(step: StepReport, params: Record<string, unknown>) {
           <li v-for="{ step, status, statusText, failed } in steps" :key="step.step_id" class="step">
             <button type="button" class="step-head" :aria-label="`查看第 ${step.step_id} 步的详情`" @click="selected = step">
               <span class="step-no" :class="`is-${status}`">
-                <Check v-if="status === 'success' || status === 'repaired'" class="size-3.5" />
+                <LoaderCircle v-if="status === 'running' || status === 'repairing'" class="size-3.5 animate-spin" />
+                <Check v-else-if="status === 'success' || status === 'repaired'" class="size-3.5" />
                 <TriangleAlert v-else-if="status === 'warning'" class="size-3.5" />
                 <X v-else-if="status === 'failed'" class="size-3.5" />
                 <template v-else>{{ step.step_id }}</template>

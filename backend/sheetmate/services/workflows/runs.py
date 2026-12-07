@@ -6,17 +6,29 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+import xml.etree.ElementTree as ET
+import zipfile
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, object_session
 
 from sheetmate.core.config.settings import settings
-from sheetmate.db.models import FileRecord, Run, new_id, now
+from sheetmate.db.models import (
+    FileConversation,
+    FileCustomer,
+    FileRecipe,
+    FileRecord,
+    RecipeRecord,
+    Run,
+    new_id,
+    now,
+)
 from sheetmate.engine.tables.workspace import WorkspaceManager
 from sheetmate.engine.workbooks.atomic import link_or_copy
 from sheetmate.engine.scripts.references import bind_script_references, externalize_script_references
@@ -55,36 +67,68 @@ def output_path(run: Run, filename: str) -> Path:
     return output_path_for(run.id, filename, customer_id=run.customer_id, conversation_id=run.conversation_id)
 
 
+BATCH_LIGHTWEIGHT_PROFILE_THRESHOLD = 20
+
+
+def _lightweight_xlsx_profile(path: Path) -> dict[str, Any]:
+    """大批量（>20 个）Excel 输出的轻量画像：只从 xl/workbook.xml 读工作表名，避免逐个做整表 pandas 解析与统计。"""
+    sheets: list[dict[str, Any]] = []
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if "xl/workbook.xml" in archive.namelist():
+                root = ET.fromstring(archive.read("xl/workbook.xml"))
+                for elem in root.iter():
+                    if elem.tag.endswith("}sheet") or elem.tag == "sheet":
+                        name = elem.attrib.get("name")
+                        if name:
+                            sheets.append({"sheet": name, "rows": 0, "cols": 0, "columns": []})
+    except Exception:
+        sheets = []
+    return {"sheets": sheets, "lightweight_profile": True}
+
+
 def prepare_delivery_files(
     run_id: str,
     artifacts: list[dict[str, Any]],
     *,
     customer_id: str | None = None,
     conversation_id: str | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    lightweight_threshold: int = BATCH_LIGHTWEIGHT_PROFILE_THRESHOLD,
 ) -> list[dict[str, Any]]:
     """在数据库写事务之外完成交付文件的复制、读表与画像，避免批量交付长占 SQLite 写锁。"""
     from sheetmate.services.files import service as file_service
 
-    prepared: list[dict[str, Any]] = []
+    unique_artifacts: list[tuple[dict[str, Any], Path, Path]] = []
     seen: set[Path] = set()
+    for artifact in artifacts:
+        source_path = Path(artifact["path"])
+        resolved = source_path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique_artifacts.append((artifact, source_path, resolved))
+
+    total = len(unique_artifacts)
+    lightweight_batch = total > lightweight_threshold
+    prepared: list[dict[str, Any]] = []
     try:
-        for artifact in artifacts:
-            source_path = Path(artifact["path"])
-            resolved = source_path.resolve()
-            if resolved in seen:
-                continue
-            seen.add(resolved)
+        for index, (artifact, source_path, resolved) in enumerate(unique_artifacts, start=1):
             name = file_service.safe_filename(artifact.get("name") or source_path.name)
             path = output_path_for(run_id, f"{uuid4().hex[:8]}_{name}",
                                    customer_id=customer_id, conversation_id=conversation_id)
             link_or_copy(source_path, path)
             sheets = None
-            if path.suffix.lower() != ".zip":
-                try:
-                    sheets = file_service.read_file_sheets(path)
-                except Exception:
-                    sheets = None
-            profile = file_service.profile_file(path, sheets=sheets)
+            suffix = path.suffix.lower()
+            if lightweight_batch and suffix in {".xlsx", ".xlsm"}:
+                profile = _lightweight_xlsx_profile(path)
+            else:
+                if suffix != ".zip":
+                    try:
+                        sheets = file_service.read_file_sheets(path)
+                    except Exception:
+                        sheets = None
+                profile = file_service.profile_file(path, sheets=sheets)
             prepared.append({
                 "artifact": artifact,
                 "source_path": source_path,
@@ -94,6 +138,11 @@ def prepare_delivery_files(
                 "sheets": sheets,
                 "profile": profile,
             })
+            if on_progress is not None and (index == 1 or index % 5 == 0 or index == total):
+                try:
+                    on_progress(index, total, name)
+                except Exception:
+                    pass
     except BaseException:
         for item in prepared:
             item["path"].unlink(missing_ok=True)
@@ -143,7 +192,9 @@ def register_delivery_files(db: Session, run: Run, artifacts: list[dict[str, Any
 
 
 def finish_run(db: Session, run_id: str, report: dict[str, Any], *, verification: dict[str, Any] | None = None,
-               output_file_id: str | None = None, diff: dict[str, Any] | None = None, outputs_metrics: dict[str, float] | None = None) -> Run:
+               output_file_id: str | None = None, diff: dict[str, Any] | None = None, outputs_metrics: dict[str, float] | None = None,
+               timeline: list[dict[str, Any]] | None = None, stage_timings: dict[str, int] | None = None,
+               execution_meta: dict[str, Any] | None = None) -> Run:
     run = db.get(Run, run_id)
     if run is None:
         raise NotFound("运行记录不存在")
@@ -170,6 +221,13 @@ def finish_run(db: Session, run_id: str, report: dict[str, Any], *, verification
     validation["artifacts"] = report.get("artifacts", [])
     validation["files"] = report.get("files", [])
     validation["checkpoints"] = report.get("validation_checkpoints", [])
+    merged_timings = {**(report.get("stage_timings") or {}), **(stage_timings or {})}
+    if merged_timings:
+        validation["stage_timings"] = merged_timings
+    if timeline:
+        validation["timeline"] = timeline[-500:]
+    if execution_meta:
+        validation["execution_meta"] = execution_meta
     run.validation = externalize_script_references(validation)
     _bind_scripts(run)
     run.verification = verification or {}
@@ -181,6 +239,63 @@ def finish_run(db: Session, run_id: str, report: dict[str, Any], *, verification
     # 连续追问可能在同一秒内完成，保留微秒才能取到最后一次执行快照。
     run.finished_at = datetime.now()
     return run
+
+
+def fail_run(
+    db: Session,
+    run_id: str,
+    *,
+    status: str = "failed",
+    error: str = "",
+    summary: str = "",
+    steps: list[dict[str, Any]] | None = None,
+    inputs: list[dict[str, Any]] | None = None,
+    duration_ms: int | None = None,
+    timeline: list[dict[str, Any]] | None = None,
+    stage_timings: dict[str, int] | None = None,
+    execution_meta: dict[str, Any] | None = None,
+) -> Run | None:
+    """兜底结束仍处于 running 的运行记录（脱敏拦截、手动停止、未捕获异常等），避免永远卡在「正在执行…」。"""
+    run = db.get(Run, run_id)
+    if run is None or run.status != "running":
+        return run
+    run.status = status if status in {"failed", "cancelled", "interrupted", "escalated"} else "failed"
+    if steps:
+        run.steps = externalize_script_references([_slim_step(deepcopy(s)) for s in steps])
+        run.tool_sequence = " → ".join(str(s.get("formula")) for s in steps)
+    validation = dict(run.validation or {})
+    if inputs:
+        validation["inputs"] = inputs
+    if stage_timings:
+        validation["stage_timings"] = {**(validation.get("stage_timings") or {}), **stage_timings}
+    if timeline:
+        validation["timeline"] = timeline[-500:]
+    if execution_meta:
+        validation["execution_meta"] = execution_meta
+    run.validation = externalize_script_references(validation)
+    _bind_scripts(run)
+    run.error = error or run.error or "执行未完成"
+    if summary:
+        run.summary = summary
+    if duration_ms is not None:
+        run.duration_ms = int(duration_ms)
+    elif run.created_at:
+        run.duration_ms = max(0, int((datetime.now() - run.created_at).total_seconds() * 1000))
+    run.finished_at = datetime.now()
+    return run
+
+
+def reconcile_orphan_run(db: Session, run: Run, *, active_job_exists: bool) -> bool:
+    """检测并修正已经失去后台任务的「假运行」重跑记录。"""
+    if run.status != "running" or run.kind != "replay" or active_job_exists:
+        return False
+    fail_run(
+        db,
+        run.id,
+        status="interrupted",
+        error="后台执行任务已结束或意外中断，未能写入最终结果。请查看日志或重新执行。",
+    )
+    return True
 
 
 def _retain_step_files(db: Session, run: Run, steps: list[dict[str, Any]]) -> None:
@@ -305,6 +420,102 @@ def run_dict(run: Run, *, with_steps: bool = True) -> dict[str, Any]:
 def _bind_scripts(run: Run) -> None:
     bind_script_references([run.steps, run.validation], user_id=run.user_id,
                            customer_id=run.customer_id, conversation_id=run.conversation_id)
+
+
+def delete_run(db: Session, run: Run) -> dict[str, int]:
+    """删除一条运行记录及其专属产物（运行工作区、中间文件、重跑输出与未复用的临时输入），不删客户/流程共享原件。"""
+    from sheetmate.services.files import service as file_service
+    from sheetmate.services.scripts.cleanup import queue_unreferenced_scope_scripts
+
+    run_id = run.id
+    customer_id = run.customer_id
+    conversation_id = run.conversation_id
+    is_run_scoped = run.kind == "replay" or (run.validation or {}).get("scope") == file_service.RUN_SCOPE
+
+    run_outputs = list(db.scalars(select(FileRecord).where(FileRecord.run_id == run_id)))
+    input_ids = list(dict.fromkeys(fid for fid in (run.input_file_ids or []) if isinstance(fid, str) and fid))
+    run_inputs = (
+        [
+            record for record in db.scalars(select(FileRecord).where(FileRecord.id.in_(input_ids)))
+            if (record.profile or {}).get("run_input")
+        ]
+        if input_ids
+        else []
+    )
+
+    # 先解除 run_id 指向；仅清理本运行专属文件（重跑作用域输出、过程文件、临时重跑输入）。
+    exclusive_by_id: dict[str, FileRecord] = {}
+    for record in run_outputs:
+        profile = record.profile or {}
+        is_intermediate = bool(profile.get("intermediate") or profile.get("step_id") is not None)
+        record.run_id = None
+        if is_run_scoped or is_intermediate:
+            exclusive_by_id[record.id] = record
+    for record in run_inputs:
+        exclusive_by_id[record.id] = record
+
+    # 运行工作区（DuckDB 与 _files 临时目录）在事务提交后清理。
+    file_service.defer_after_commit(db, lambda rid=run_id: run_workspaces.delete(rid))
+    db.delete(run)
+    db.flush()
+
+    deleted_files = 0
+    if exclusive_by_id:
+        candidate_ids = set(exclusive_by_id)
+        still_referenced: set[str] = set()
+
+        def _collect_refs(value: Any) -> None:
+            if isinstance(value, str):
+                if value in candidate_ids:
+                    still_referenced.add(value)
+            elif isinstance(value, dict):
+                fid = value.get("file_id")
+                if isinstance(fid, str) and fid in candidate_ids:
+                    still_referenced.add(fid)
+                for item in value.values():
+                    _collect_refs(item)
+            elif isinstance(value, list):
+                for item in value:
+                    _collect_refs(item)
+
+        for other_run in db.scalars(select(Run)):
+            for fid in other_run.input_file_ids or []:
+                if fid in candidate_ids:
+                    still_referenced.add(fid)
+            if other_run.output_file_id in candidate_ids:
+                still_referenced.add(other_run.output_file_id)
+            _collect_refs(other_run.steps or [])
+            _collect_refs(other_run.validation or {})
+            if len(still_referenced) == len(candidate_ids):
+                break
+        if len(still_referenced) < len(candidate_ids):
+            for recipe in db.scalars(select(RecipeRecord)):
+                _collect_refs(recipe.body or {})
+                if len(still_referenced) == len(candidate_ids):
+                    break
+
+        purge_ids = [fid for fid in candidate_ids if fid not in still_referenced]
+        if purge_ids:
+            db.execute(delete(FileCustomer).where(FileCustomer.file_id.in_(purge_ids)))
+            db.execute(delete(FileConversation).where(FileConversation.file_id.in_(purge_ids)))
+            db.execute(delete(FileRecipe).where(FileRecipe.file_id.in_(purge_ids)))
+            paths_to_check: set[str] = set()
+            for fid in purge_ids:
+                record = exclusive_by_id[fid]
+                paths_to_check.add(record.stored_path)
+                db.delete(record)
+                deleted_files += 1
+            db.flush()
+            for path in paths_to_check:
+                if db.scalar(select(FileRecord.id).where(FileRecord.stored_path == path).limit(1)) is None:
+                    db.info.setdefault("deleted_file_paths", set()).add(path)
+
+    queue_unreferenced_scope_scripts(
+        db,
+        customer_ids={customer_id} if customer_id else None,
+        conversation_ids={conversation_id} if conversation_id else None,
+    )
+    return {"deleted_files": deleted_files}
 
 
 def get_run(db: Session, run_id: str) -> Run:

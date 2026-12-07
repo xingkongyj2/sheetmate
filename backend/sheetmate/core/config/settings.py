@@ -84,6 +84,8 @@ class Settings:
     agent_max_iterations: int
     # 流程某一步出错时，AI 最多自动修复几次。环境变量 REPAIR_MAX_ATTEMPTS。
     repair_max_attempts: int
+    # 已录制流程重跑时，单步 AI 自动修复上限（避免长时间循环与逻辑漂移）。环境变量 REPLAY_REPAIR_MAX_ATTEMPTS。
+    replay_repair_max_attempts: int
     # 生成流程后与人工结果比对不通过时，最多再修正几轮。环境变量 VERIFY_MAX_ROUNDS。
     verify_max_rounds: int
     # 首次启动是否写入示例客户。环境变量 SEED_DEMO。
@@ -155,6 +157,7 @@ def _load_settings() -> Settings:
         max_upload_mb=_env_int("MAX_UPLOAD_MB", 50),
         agent_max_iterations=_env_int("AGENT_MAX_ITERATIONS", 1000),
         repair_max_attempts=_env_int("REPAIR_MAX_ATTEMPTS", 30),
+        replay_repair_max_attempts=_env_int("REPLAY_REPAIR_MAX_ATTEMPTS", 5),
         verify_max_rounds=_env_int("VERIFY_MAX_ROUNDS", 20),
         seed_demo=_env_bool("SEED_DEMO", True),
         admin_account=_env("ADMIN_ACCOUNT", "admin"),

@@ -863,7 +863,8 @@ class PrivacyPrepareError(ServiceError):
 
 @contextlib.asynccontextmanager
 async def protecting(file_ids: Iterable[str] = (), *, workspace: Any = None, conversation_id: str | None = None,
-                     user_id: int | None = None) -> AsyncIterator[None]:
+                     user_id: int | None = None,
+                     notify: Callable[[str], Awaitable[None]] | None = None) -> AsyncIterator[None]:
     """对话之外（公式生成、流程重放、澄清）调用正常模型前的脱敏准备：先给这些文件脱敏，成功了才放行。
 
     失败时抛出 ServiceError（原因是写给用户看的话），期间不会有任何内容发给正常模型。"""
@@ -871,11 +872,17 @@ async def protecting(file_ids: Iterable[str] = (), *, workspace: Any = None, con
     with bind(scope):
         ids = [file_id for file_id in dict.fromkeys(file_ids) if file_id]
         if ids:
+            ticker = asyncio.create_task(_report_progress(ids, notify)) if notify is not None else None
             try:
                 await prepare_files(conversation_id=conversation_id or "", files=[{"file_id": file_id} for file_id in ids],
                                     emit=_silent, workspace=workspace, sources_only=True)
             except PrivacyBlocked as exc:
                 raise PrivacyPrepareError(str(exc)) from exc
+            finally:
+                if ticker is not None:
+                    ticker.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await ticker
         scope.ready = True
         yield
 

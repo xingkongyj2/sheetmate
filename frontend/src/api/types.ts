@@ -317,9 +317,70 @@ export interface RunBrief {
   verification: { status: string; overall_match_rate: number; summary: string } | null
 }
 
+export interface RunTimelineEntry {
+  ts: string
+  elapsed_ms: number
+  kind: string
+  level: 'info' | 'warning' | 'error'
+  title: string
+  detail?: Record<string, unknown>
+}
+
+export interface RunLiveStepProgress {
+  step_id: number
+  name: string
+  phase?: 'running' | 'validating_outputs' | string
+  elapsed_ms?: number
+  output_file_count?: number
+  rss_mb?: number
+  done?: number
+  total?: number
+  filename?: string
+  stdout_tail?: string
+  stderr_tail?: string
+}
+
+export interface RunExecutionMeta {
+  mode?: 'local_recorded' | 'ai_logic' | 'ai_repaired' | string
+  used_ai?: boolean
+  used_privacy_prep?: boolean
+  repair_attempts?: number
+  logic_steps?: number
+  total_steps?: number
+}
+
+export interface RunLiveState {
+  running: boolean
+  job_id: string | null
+  event_seq: number
+  stage?: string
+  stage_message?: string
+  elapsed_ms?: number
+  recipe_name?: string
+  recipe_version?: number | null
+  steps?: Partial<StepReport>[]
+  inputs?: { alias: string; filename?: string; sheet?: string | null; rows?: number; columns?: number; warnings?: string[] }[]
+  active_step_progress?: RunLiveStepProgress | null
+  stage_timings?: Record<string, number>
+  execution_meta?: RunExecutionMeta
+  timeline?: RunTimelineEntry[]
+}
+
 export interface RunDetail extends RunBrief {
+  recipe_name?: string
+  customer_name?: string
   steps: StepReport[]
-  validation: Record<string, unknown> & { checks?: ValidationCheck[]; summary?: string; status?: string; files?: RecipeArtifact[] }
+  validation: Record<string, unknown> & {
+    checks?: ValidationCheck[]
+    summary?: string
+    status?: string
+    files?: RecipeArtifact[]
+    inputs?: { alias: string; kind?: string; filename?: string; sheet?: string | null; rows?: number; columns?: string[]; renames?: Record<string, string>; warnings?: string[]; file_id?: string }[]
+    outputs?: { sheet: string; rows: number }[]
+    timeline?: RunTimelineEntry[]
+    stage_timings?: Record<string, number>
+    execution_meta?: RunExecutionMeta
+  }
   verification_detail: Record<string, unknown>
 }
 

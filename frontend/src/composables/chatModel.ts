@@ -7,7 +7,7 @@
  * - artifacts 产物：结果表、文件、处理流程卡片、澄清问题
  * 刷新页面时用数据库里存的事件重新归并，得到同样的界面。
  */
-import type { AgentEvent, DiffCard, ExecutionState, PrivacyReport, PublicOperationDetail, RecipeFlowData, RecipeJSON, RecipeToolKind, ScriptReference, StepReport, VerifyReport } from '@/api/types'
+import type { AgentEvent, DiffCard, ExecutionState, PrivacyReport, PublicOperationDetail, RecipeFlowData, RecipeJSON, RecipeToolKind, RunLiveStepProgress, ScriptReference, StepReport, VerifyReport } from '@/api/types'
 import { readPrivacyReport, readPrivacyStart } from './privacyPresentation.ts'
 import { scriptReferences } from './scriptPresentation.ts'
 import { recipeProcessDetails, type RecipeProcessDetail } from './recipeProcessDetails'
@@ -111,6 +111,9 @@ export interface RecipeProgress {
   file?: FileArtifact
   files?: FileArtifact[]
   failed?: string
+  stage?: string
+  stageMessage?: string
+  activeStepProgress?: RunLiveStepProgress | null
 }
 
 export interface FileArtifact {
@@ -267,6 +270,54 @@ export function applyRecipeEvent(p: RecipeProgress, e: AgentEvent): boolean {
 
 function mergeRecipeEvent(p: RecipeProgress, e: AgentEvent): boolean {
   switch (e.type) {
+    case 'run_created':
+      p.runId = e.run_id ?? p.runId
+      p.recipeId = e.recipe_id ?? p.recipeId
+      p.recipeName = e.recipe_name ?? p.recipeName
+      p.recipeVersion = e.recipe_version ?? p.recipeVersion
+      p.stage = 'starting'
+      p.stageMessage = '正在准备执行…'
+      if (!p.steps.length && Array.isArray(e.steps)) {
+        p.steps = e.steps.map((s: Record<string, unknown>) => ({
+          step_id: Number(s.step_id ?? s.id ?? 0),
+          name: String(s.name ?? ''),
+          formula: String(s.formula ?? ''),
+          kind: s.kind as RecipeToolKind | undefined,
+          formula_name: String(s.formula_name ?? s.formula ?? ''),
+          formula_kind: String(s.formula_kind ?? 'builtin'),
+          description: String(s.description ?? ''),
+          output: String(s.output ?? ''),
+          status: 'pending' as const,
+          repairs: [],
+        }))
+      }
+      p.status = 'running'
+      return true
+    case 'run_stage':
+      p.stage = e.stage ?? p.stage
+      if (typeof e.message === 'string' && e.message) p.stageMessage = e.message
+      return true
+    case 'recipe_step_progress': {
+      p.activeStepProgress = {
+        step_id: Number(e.step_id ?? 0),
+        name: String(e.name ?? ''),
+        phase: e.phase,
+        elapsed_ms: e.elapsed_ms,
+        output_file_count: e.output_file_count,
+        rss_mb: e.rss_mb,
+        done: e.done,
+        total: e.total,
+        filename: e.filename,
+        stdout_tail: e.stdout_tail,
+        stderr_tail: e.stderr_tail,
+      }
+      if (e.phase === 'validating_outputs' && e.total) {
+        p.stageMessage = `脚本已完成，正在校验生成文件（${e.done}/${e.total}）…`
+      } else if (e.output_file_count) {
+        p.stageMessage = `正在执行「${e.name || `第 ${e.step_id} 步`}」（已生成 ${e.output_file_count} 个文件）…`
+      }
+      return true
+    }
     case 'recipe_learn_start':
       p.mode = e.mode === 'revise' ? 'revise' : 'learn'
       p.status = 'thinking'
@@ -327,6 +378,9 @@ function mergeRecipeEvent(p: RecipeProgress, e: AgentEvent): boolean {
     case 'recipe_step_start': {
       const s = stepOf(p, e.step_id)
       if (s) s.status = 'running'
+      p.stage = 'running_step'
+      p.stageMessage = `正在处理「${e.name || `第 ${e.step_id} 步`}」…`
+      p.activeStepProgress = { step_id: Number(e.step_id ?? 0), name: String(e.name ?? ''), phase: 'running', elapsed_ms: 0 }
       return true
     }
     case 'recipe_step_error': {
@@ -356,6 +410,7 @@ function mergeRecipeEvent(p: RecipeProgress, e: AgentEvent): boolean {
       return true
     }
     case 'recipe_step_done': {
+      p.activeStepProgress = null
       const s = stepOf(p, e.step_id)
       const planned = p.recipe?.steps.find((item) => item.id === e.step_id)
       if (planned) {
@@ -379,6 +434,8 @@ function mergeRecipeEvent(p: RecipeProgress, e: AgentEvent): boolean {
       p.validation = e.report
       return true
     case 'recipe_run_done':
+      p.activeStepProgress = null
+      p.stage = 'finished'
       if (typeof e.recipe_persisted === 'boolean') {
         p.recipePersisted = e.recipe_persisted
         if (!e.recipe_persisted) p.saved = undefined

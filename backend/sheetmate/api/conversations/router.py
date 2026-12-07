@@ -167,7 +167,8 @@ async def upload_file(conversation_id: str, background: BackgroundTasks, file: U
             file_service.retain_for_recipe(db, record, conv.customer_id, conv.recipe_id)
         tables = file_service.load_into_workspace(conv_service.workspace(conv.id), record, protect=True)
     db.commit()   # 后台识别要读到刚保存的文件
-    background.add_task(privacy_service.identify_uploaded, record.id)   # 上传后自动识别敏感列，发第一条消息时直接用结果
+    if not for_run:
+        background.add_task(privacy_service.identify_uploaded, record.id)   # 上传后自动识别敏感列，发第一条消息时直接用结果
     return {"ok": True, "file": file_service.file_dict(record),
             "tables": [conv_service._table_brief(t, conversation=conv) for t in tables]}
 

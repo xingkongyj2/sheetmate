@@ -3,7 +3,7 @@
  * 一个流程的运行记录（流程详情页「运行记录」标签）：按天分组——今天、昨天，再往前显示日期；
  * 每行展示专用小团子 IP 状态图标 + 第 N 次执行 + 执行状态 + 执行时间 + 结果查看/下载。
  */
-import { ChevronRight, Download, Eye, Folder, LoaderCircle } from '@lucide/vue'
+import { ChevronRight, Download, Eye, Folder, LoaderCircle, Trash2 } from '@lucide/vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { fileApi, runApi } from '@/api'
@@ -13,6 +13,7 @@ import MascotLoader from '@/components/brand/MascotLoader.vue'
 import RunStatusMascot from '@/components/brand/RunStatusMascot.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import { primaryRunDeliveryId, runDeliveryFiles } from '@/composables/deliveryFiles'
+import { useConfirm } from '@/composables/useConfirm'
 import { useFilePreview } from '@/composables/useFilePreview'
 import { useToast } from '@/composables/useToast'
 
@@ -21,6 +22,7 @@ import RunDetailDialog from './RunDetailDialog.vue'
 const props = defineProps<{ recipeId: string; recipeName: string; customerId?: string | null }>()
 const emit = defineEmits<{ changed: [] }>()
 const toast = useToast()
+const { confirmDelete } = useConfirm()
 const runs = ref<RunBrief[]>([])
 const loading = ref(true)
 const loadError = ref('')
@@ -28,6 +30,7 @@ const selectedRun = ref<{ id: string; sequence: number } | null>(null)
 const zippingRunId = ref<string | null>(null)
 const openFilePreview = useFilePreview()
 let requestVersion = 0
+let pollTimer: ReturnType<typeof setInterval> | undefined
 
 async function downloadRunZip(run: Row) {
   if (zippingRunId.value || run.output_files.length < 2) return
@@ -42,23 +45,46 @@ async function downloadRunZip(run: Row) {
   }
 }
 
-async function load() {
+async function load(silent = false) {
   const version = ++requestVersion
-  loading.value = true
-  loadError.value = ''
+  if (!silent) {
+    loading.value = true
+    loadError.value = ''
+  }
   try {
     const records = await runApi.list({ recipe_id: props.recipeId, customer_id: props.customerId ?? undefined })
     if (version === requestVersion) runs.value = records
   } catch (error) {
-    if (version === requestVersion) loadError.value = errorText(error)
+    if (version === requestVersion && !silent) loadError.value = errorText(error)
   } finally {
-    if (version === requestVersion) loading.value = false
+    if (version === requestVersion && !silent) loading.value = false
   }
 }
 
 async function onChanged() {
   emit('changed')
   await load()
+}
+
+async function removeRun(run: Row) {
+  if (run.status === 'running') {
+    toast.info('该运行正在执行中，请先停止后再删除')
+    return
+  }
+  const outputHint = run.output_files.length
+    ? `本次执行产生的 ${run.output_files.length} 个输出文件和中间数据也会一起清理，客户原文件不受影响。`
+    : '本次运行的记录和中间数据会被删除，客户原文件不受影响。'
+  if (!await confirmDelete({
+    title: '删除这条运行记录？',
+    target: `${props.recipeName} · 第 ${run.sequence} 次执行`,
+    description: `${outputHint}此操作无法撤销。`,
+    confirmText: '删除记录',
+    action: () => runApi.remove(run.run_id),
+  })) return
+  if (selectedRun.value?.id === run.run_id) selectedRun.value = null
+  runs.value = runs.value.filter((item) => item.run_id !== run.run_id)
+  toast.success('已删除运行记录')
+  emit('changed')
 }
 
 // ---- 按天分组 ----
@@ -96,8 +122,16 @@ const groups = computed(() => {
   return result
 })
 
-onMounted(load)
-onBeforeUnmount(() => { requestVersion++ })
+onMounted(() => {
+  void load()
+  pollTimer = setInterval(() => {
+    if (runs.value.some((r) => r.status === 'running')) void load(true)
+  }, 5000)
+})
+onBeforeUnmount(() => {
+  requestVersion++
+  if (pollTimer !== undefined) clearInterval(pollTimer)
+})
 </script>
 
 <template>
@@ -105,7 +139,7 @@ onBeforeUnmount(() => { requestVersion++ })
     <MascotLoader v-if="loading" size="sm" class="h-36" />
     <div v-else-if="loadError" class="card-soft py-8 text-center" role="alert">
       <p class="text-sm text-error">{{ loadError }}</p>
-      <button type="button" class="btn-line mt-3" @click="load">重新加载</button>
+      <button type="button" class="btn-line mt-3" @click="load()">重新加载</button>
     </div>
     <p v-else-if="!runs.length" class="card-soft py-10 text-center text-sm text-faint">还没有运行过</p>
     <div v-else class="space-y-8">
@@ -151,6 +185,16 @@ onBeforeUnmount(() => { requestVersion++ })
               <button type="button" class="icon-btn" title="查看结果" aria-label="查看结果" @click="openFilePreview(run.output_file_id)"><Eye class="size-4" /></button>
               <a :href="fileApi.downloadUrl(run.output_file_id)" class="icon-btn" title="下载结果" aria-label="下载结果"><Download class="size-4" /></a>
             </span>
+            <button
+              type="button"
+              class="icon-btn relative z-[1] shrink-0 hover:text-error"
+              :disabled="run.status === 'running'"
+              :title="run.status === 'running' ? '运行中，请先停止后再删除' : '删除这条运行记录'"
+              :aria-label="`删除第 ${run.sequence} 次执行记录`"
+              @click.stop="removeRun(run)"
+            >
+              <Trash2 class="size-4" />
+            </button>
             <ChevronRight class="pointer-events-none size-4 shrink-0 text-faint" />
           </li>
         </ul>

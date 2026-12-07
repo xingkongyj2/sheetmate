@@ -24,6 +24,7 @@ const router = createRouter({
         { path: 'customers', name: 'customers', component: () => import('@/views/CustomersView.vue') },
         { path: 'customers/:id', name: 'customer', component: () => import('@/views/CustomerDetailView.vue'), props: true },
         { path: 'customers/:id/recipes/:recipeId', name: 'recipe', component: () => import('@/views/RecipeDetailView.vue'), props: true },
+        { path: 'runs/:runId', name: 'run-detail', component: () => import('@/views/RunDetailView.vue'), props: true },
       ],
     },
     {

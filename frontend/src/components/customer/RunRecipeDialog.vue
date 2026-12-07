@@ -6,10 +6,10 @@
  * 客户页发起的执行，临时上传的输入和每次的结果都只记在各次执行里，不进文件页。
  * 正常情况下不调用 AI；出错时可选让 AI 自动修复。
  */
-import { Check, ChevronDown, ChevronRight, CircleX, Download, Eye, Files, FileSpreadsheet, Sheet, LoaderCircle, Play, RotateCcw, Square, TriangleAlert, Upload, X } from '@lucide/vue'
+import { Check, ChevronDown, ChevronRight, CircleX, Download, Eye, Files, FileSpreadsheet, Sheet, LoaderCircle, Play, RotateCcw, Square, SquareArrowOutUpRight, TriangleAlert, Upload, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 
-import { conversationApi, customerApi, fileApi, recipeApi } from '@/api'
+import { conversationApi, customerApi, fileApi, recipeApi, runApi } from '@/api'
 import { errorText } from '@/api/http'
 import type { CustomerWorkflow, FileInfo } from '@/api/types'
 import RecipeIcon from '@/components/brand/RecipeIcon.vue'
@@ -67,15 +67,30 @@ const sampleOf = (input: RunInput) => sampleFile(props.recipe.recipe, input, poo
 const stage = ref<'pick' | 'run'>('pick')
 const uploading = ref<{ alias: string; done: number; total: number; batch: boolean } | null>(null)
 const canUpload = computed(() => !!(props.customerId || props.conversationId))
-const allowRepair = true  // 出错时让 AI 自动修复，始终开启
+const allowRepair = ref(true)  // 出错时允许 AI 局部修复；可按需关闭以严格按录制脚本执行
 const items = ref<RunItem[]>([])
 const running = ref(false)
 const stopping = ref(false)
+const stoppingSingle = ref(false)
 const detailRunId = ref<string | null>(null)
 const activeIndex = ref(0)           // 正在跑（或最后跑过）的那一次：流程图默认跟着它
 const viewing = ref<number | null>(null)   // 手动点开查看的某一次；下一次开始执行时回到自动跟随
 const openFilePreview = useFilePreview()
 onBeforeUnmount(() => { stopping.value = true })   // 关掉窗口：当前这个跑完后不再启动后面的
+
+async function stopActiveRun() {
+  const runId = progress.value.runId
+  if (!runId || stoppingSingle.value) return
+  stoppingSingle.value = true
+  try {
+    await runApi.stop(runId)
+    toast.success('已发送停止指令')
+  } catch (err) {
+    toast.error(errorText(err))
+  } finally {
+    stoppingSingle.value = false
+  }
+}
 
 const entries = (input: RunInput) => choice[input.alias] ?? []
 const fileOf = (pick: Choice | undefined) => (pick ? pool.value.find((file) => file.file_id === pick.fileId) ?? null : null)
@@ -201,10 +216,11 @@ async function execute(indices: number[]) {
       item.files = []
       const fileIds = [...new Set(Object.values(item.mapping).map((key) => key.split('::')[0]))]
       const handle = recipeApi.run(props.recipe.recipe_id, {
-        file_ids: fileIds, inputs: item.mapping, allow_repair: allowRepair,
+        file_ids: fileIds, inputs: item.mapping, allow_repair: allowRepair.value,
         scoped: true, label: items.value.length > 1 ? item.label || undefined : undefined,
       }, (e) => {
-        if (e.type.startsWith('recipe_')) applyRecipeEvent(item.progress, e)
+        if (e.type.startsWith('recipe_') || e.type === 'run_created' || e.type === 'run_stage') applyRecipeEvent(item.progress, e)
+        else if (e.type === 'activity' && e.text) item.progress.stageMessage = String(e.text)
         else if (e.type === 'file') {
           const file = { file_id: e.file_id, filename: e.filename, download_url: e.download_url, sheets: e.sheets }
           addProgressFile(item.progress, file)
@@ -355,16 +371,19 @@ const singleBanner = computed<{ tone: BannerTone; title: string; desc: string }>
   if (running.value) {
     const repairing = steps.find((step) => step.status === 'repairing')
     const active = steps.find((step) => step.status === 'running')
+    const liveDesc = progress.value.stageMessage
     return {
       tone: 'running',
       title: repairing ? '正在自动修复并重试…' : '正在执行流程…',
-      desc: repairing
-        ? `正在修复「${repairing.name}」`
-        : active
-          ? `正在处理「${active.name}」（已完成 ${stepsFinished.value}/${totalSteps}）`
-          : totalSteps
-            ? `已完成 ${stepsFinished.value}/${totalSteps} 个节点`
-            : '正在准备输入文件…',
+      desc: liveDesc
+        ? liveDesc
+        : repairing
+          ? `正在修复「${repairing.name}」`
+          : active
+            ? `正在处理「${active.name}」（已完成 ${stepsFinished.value}/${totalSteps}）`
+            : totalSteps
+              ? `已完成 ${stepsFinished.value}/${totalSteps} 个节点`
+              : '正在准备输入文件…',
     }
   }
   if (failedOf(progress.value)) {
@@ -526,15 +545,27 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
             <div class="text-[15px] font-semibold leading-snug text-ink">{{ singleBanner.title }}</div>
             <p v-if="singleBanner.desc" class="mt-0.5 text-xs leading-5 text-mute">{{ singleBanner.desc }}</p>
           </div>
-          <button
-            v-if="!elevated && progress.runId && !running"
-            type="button"
-            class="btn-text shrink-0 gap-0.5 px-2.5 py-1.5 text-xs font-medium"
-            aria-haspopup="dialog"
-            @click="detailRunId = progress.runId!"
-          >
-            运行详情<ChevronRight class="size-3.5 text-faint" />
-          </button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <RouterLink
+              v-if="progress.runId"
+              :to="{ name: 'run-detail', params: { runId: progress.runId } }"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn-line h-8 shrink-0 gap-1.5 px-3 py-0 text-xs"
+              title="在新标签页查看完整执行详情、实时日志与阶段耗时"
+            >
+              查看详情<SquareArrowOutUpRight class="size-3.5 text-mute" />
+            </RouterLink>
+            <button
+              v-if="!elevated && progress.runId && !running"
+              type="button"
+              class="btn-text shrink-0 gap-0.5 px-2 py-1.5 text-xs font-medium"
+              aria-haspopup="dialog"
+              @click="detailRunId = progress.runId!"
+            >
+              节点详情<ChevronRight class="size-3.5 text-faint" />
+            </button>
+          </div>
         </div>
 
         <!-- 快捷结果文件：>3 个汇聚为可打开文件夹，<=3 个直接展示 -->
@@ -629,7 +660,15 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
                 <button type="button" class="icon-btn size-7 shrink-0" title="查看结果" :aria-label="`查看结果 ${file.filename}`" @click="previewOutput(file)"><Eye class="size-4" /></button>
                 <a :href="file.download_url" class="icon-btn size-7 shrink-0" title="下载结果" :aria-label="`下载结果 ${file.filename}`"><Download class="size-4" /></a>
               </template>
-              <button v-if="!elevated && item.progress.runId && (item.state === 'done' || item.state === 'failed')" type="button" class="btn-text h-7 shrink-0 px-2 py-0 text-xs" aria-haspopup="dialog" @click="detailRunId = item.progress.runId!">详情</button>
+              <RouterLink
+                v-if="item.progress.runId && (item.state === 'run' || item.state === 'done' || item.state === 'failed')"
+                :to="{ name: 'run-detail', params: { runId: item.progress.runId } }"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn-text h-7 shrink-0 gap-1 px-2 py-0 text-xs"
+                title="在新标签页查看执行详情"
+              >详情<SquareArrowOutUpRight class="size-3 text-faint" /></RouterLink>
+              <button v-if="!elevated && item.progress.runId && (item.state === 'done' || item.state === 'failed')" type="button" class="btn-text h-7 shrink-0 px-2 py-0 text-xs" aria-haspopup="dialog" @click="detailRunId = item.progress.runId!">节点</button>
             </div>
             <p v-if="item.state === 'failed' && (item.progress.escalation || item.progress.failed)" class="mt-1.5 line-clamp-3 whitespace-pre-wrap pl-8 text-xs leading-relaxed text-error">{{ item.progress.escalation || item.progress.failed }}</p>
           </li>
@@ -759,12 +798,22 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
 
     <template #footer>
       <template v-if="stage === 'pick'">
-        <button v-if="multi && pendingSamples.length > 1" type="button" class="btn-text mr-auto text-xs" @click="useAllSamples">全部使用样例</button>
+        <div class="mr-auto flex flex-wrap items-center gap-3">
+          <button v-if="multi && pendingSamples.length > 1" type="button" class="btn-text px-1 text-xs" @click="useAllSamples">全部使用样例</button>
+          <label
+            class="inline-flex cursor-pointer select-none items-center gap-1.5 text-xs text-mute hover:text-ink"
+            title="开启后：正常纯本地直接跑录制脚本，仅在报错时尝试 AI 局部修复；关闭后：报错立刻停止，绝不改写脚本。"
+          >
+            <input v-model="allowRepair" type="checkbox" class="size-3.5 accent-ink" />
+            <span>出错时 AI 修复</span>
+          </label>
+        </div>
         <button class="btn-line" @click="emit('close')">取消</button>
         <button class="btn-ink" :disabled="!ready || uploading !== null" @click="run"><Play class="size-4" />{{ total > 1 ? `执行 ${total} 次` : '开始执行' }}</button>
       </template>
       <template v-else>
-        <button v-if="!single && running" class="btn-line mr-auto" :disabled="stopping" @click="stopping = true"><Square class="size-3.5" />{{ stopping ? '当前这个跑完后停止' : '停止' }}</button>
+        <button v-if="single && running && progress.runId" class="btn-line mr-auto border-error/25 text-error hover:bg-error/5" :disabled="stoppingSingle" @click="stopActiveRun"><Square class="size-3.5 fill-current" />{{ stoppingSingle ? '停止中…' : '停止执行' }}</button>
+        <button v-else-if="!single && running" class="btn-line mr-auto" :disabled="stopping" @click="stopping = true"><Square class="size-3.5" />{{ stopping ? '当前这个跑完后停止' : '停止' }}</button>
         <button v-else-if="!single && retryable" class="btn-line mr-auto" @click="retryFailed"><RotateCcw class="size-4" />重跑未成功的 {{ retryable }} 个</button>
         <button class="btn-line" :disabled="running" @click="stage = 'pick'">换文件再跑</button>
         <button class="btn-ink" :disabled="running" @click="emit('close')">{{ running ? '执行中…' : '完成' }}</button>

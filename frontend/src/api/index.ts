@@ -34,6 +34,7 @@ import type {
   RecipeVersionChanges,
   RunBrief,
   RunDetail,
+  RunLiveState,
   ScriptFile,
   TableBrief,
   TablePage,
@@ -386,7 +387,27 @@ export const runApi = {
   list: async (params: { customer_id?: string; recipe_id?: string }) =>
     (await http.get<{ runs: RunBrief[] }>('/runs', { params })).data.runs,
   get: async (id: string) =>
-    (await http.get<{ run: RunDetail; tables: { name: string; label: string; rows: number; cols: number; source: string }[] }>(`/runs/${id}`)).data,
+    (await http.get<{
+      run: RunDetail
+      tables: { name: string; label: string; rows: number; cols: number; source: string }[]
+      live?: RunLiveState | null
+    }>(`/runs/${id}`)).data,
+  events: (
+    id: string,
+    onEvent: (e: AgentEvent) => void,
+    lastEventId?: string | null,
+    options?: StreamOptions,
+  ) =>
+    getStream(
+      `/runs/${encodeURIComponent(id)}/events?${lastEventId ? `after_id=${encodeURIComponent(lastEventId)}` : 'snapshot=true'}`,
+      onEvent,
+      lastEventId ?? undefined,
+      options,
+    ),
+  stop: async (id: string) =>
+    (await http.post<{ stopped: boolean }>(`/runs/${encodeURIComponent(id)}/stop`)).data,
+  remove: async (id: string) =>
+    (await http.delete<{ deleted: boolean; deleted_files?: number }>(`/runs/${encodeURIComponent(id)}`)).data,
   tablePage: async (id: string, name: string, offset = 0, limit = 50) =>
     (await http.get<{ table: TablePage }>(`/runs/${id}/tables/${encodeURIComponent(name)}`, { params: { offset, limit } })).data.table,
   rerun: (id: string, stepId: number, params: Record<string, unknown> | null, onEvent: (e: AgentEvent) => void) =>

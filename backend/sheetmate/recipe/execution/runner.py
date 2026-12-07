@@ -13,10 +13,14 @@ run() 是异步生成器，边执行边产出事件（前端右侧「执行明�
 
 from __future__ import annotations
 
+import ast
 import asyncio
+from copy import deepcopy
 import shutil
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field, replace
@@ -48,6 +52,8 @@ from sheetmate.recipe.definition.output_rules import (
     OutputFileRule,
     evaluate_output_file_rules,
     has_explicit_output_rules,
+    rule_display_name,
+    rule_summary_text,
     step_output_file_rules,
 )
 from sheetmate.recipe.definition.schema import (
@@ -118,6 +124,8 @@ class RepairContext:
     tables_text: str  # 这一步能用的表：结构 + 样本
     library: FormulaLibrary
     script_stderr: str = ""
+    files_text: str = ""  # 这一步引用的原始文件：工作表、列名、样例及合并单元格概览
+    output_rules_text: str = ""  # 原步骤期望的输出文件规则与样例命名
 
 
 class StepRepairer(Protocol):
@@ -156,6 +164,173 @@ def _same_step_content(left: RecipeStep, right: RecipeStep) -> bool:
     """两个步骤的执行内容完全一样：同一个公式、同样的参数（脚本按内容登记，内容一样 script_id 就一样）、同样的断言。"""
     return (left.formula == right.formula and left.kind == right.kind and left.params == right.params
             and [a.model_dump() for a in left.assertions] == [a.model_dump() for a in right.assertions])
+
+
+_JUNK_FILENAME_MARKERS = ("debug", "probe", "temp_", "tmp_", "_tmp", "test_", "测试_", "草稿_")
+_UNMATCHED_FILENAME_MARKERS = (
+    "未匹配", "无法匹配", "匹配失败", "未找到", "未知账号", "未知客户", "未知公司", "unmatched", "unknown_",
+)
+
+
+def _count_check_calls(code: str) -> int:
+    """统计 Python 脚本中顶层/函数内调用 check(...) 的次数，用于阻止修复器删掉原有业务校验。"""
+    if not code:
+        return 0
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return 0
+    return sum(
+        1 for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "check"
+    )
+
+
+def _original_step_text_corpus(step: RecipeStep, original_code: str) -> str:
+    """收集原步骤脚本字面量与输出规则中的名称文本，区分原有命名与修复器新编造的垃圾文件名。"""
+    parts: list[str] = []
+    if original_code:
+        try:
+            tree = ast.parse(original_code)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    parts.append(node.value)
+        except SyntaxError:
+            parts.append(original_code)
+    for item in step.params.get("output_files") or []:
+        if isinstance(item, dict) and item.get("name"):
+            parts.append(str(item["name"]))
+    for rule in step.params.get("output_file_rules") or []:
+        if isinstance(rule, dict):
+            for key in ("name", "pattern"):
+                if rule.get(key):
+                    parts.append(str(rule[key]))
+            for sample in rule.get("sample_names") or []:
+                parts.append(str(sample))
+    return "\n".join(parts).lower()
+
+
+def _xlsx_merged_cells_summary(path: Path) -> dict[str, list[str]]:
+    """快速扫描 xlsx/xlsm XML 中的合并单元格区域（无需 openpyxl 全量解析），供修复器定位 MergedCell 问题。"""
+    if path.suffix.lower() not in {".xlsx", ".xlsm"} or not path.is_file():
+        return {}
+    result: dict[str, list[str]] = {}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+            if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+                return {}
+            rels_root = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+            rel_targets: dict[str, str] = {}
+            for rel in rels_root:
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target")
+                if rid and target:
+                    cleaned = target.lstrip("/")
+                    rel_targets[rid] = cleaned if cleaned.startswith("xl/") else f"xl/{cleaned}"
+            wb_root = ET.fromstring(archive.read("xl/workbook.xml"))
+            for elem in wb_root.iter():
+                if not (elem.tag.endswith("}sheet") or elem.tag == "sheet"):
+                    continue
+                sheet_name = elem.attrib.get("name") or ""
+                rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "r:id"), "")
+                target = rel_targets.get(rid, "")
+                if not sheet_name or target not in names:
+                    continue
+                sheet_root = ET.fromstring(archive.read(target))
+                refs = [
+                    mc.attrib["ref"]
+                    for mc in sheet_root.iter()
+                    if (mc.tag.endswith("}mergeCell") or mc.tag == "mergeCell") and mc.attrib.get("ref")
+                ]
+                if refs:
+                    result[sheet_name] = refs
+    except Exception:
+        return {}
+    return result
+
+
+def _validate_python_step_outputs(
+    original_step: RecipeStep,
+    original_code: str,
+    current_step: RecipeStep,
+    produced: list[dict[str, Any]],
+    consumed_refs: set[str],
+) -> list[str]:
+    """核对 Python 步骤的输出契约；若是 AI 自动修复后的尝试，额外拦截删校验与垃圾/大面积未匹配输出。"""
+    errors: list[str] = []
+    repaired = current_step is not original_step
+
+    if has_explicit_output_rules(original_step.params):
+        rule_checks = evaluate_output_file_rules(
+            [original_step], produced, consumed_refs=consumed_refs, step_id=original_step.id,
+        )
+        for check in rule_checks:
+            if check["status"] == "fail":
+                errors.append(check["message"])
+            elif repaired and check["status"] == "warn" and check.get("rule_id", "").endswith("_extra"):
+                rules = step_output_file_rules(
+                    original_step.output, original_step.params, consumed_refs=consumed_refs, include_legacy_fixed=True,
+                )
+                if rules and all(r.mode == "fixed" for r in rules):
+                    errors.append(
+                        f"修复后的脚本额外生成了原流程未声明的文件（{check.get('actual')}），"
+                        "请只交付原流程约定的正式输出文件，不要产出多余文件。"
+                    )
+
+    if not repaired:
+        return errors
+
+    try:
+        current_code = resolve_script_code(current_step.params)
+    except Exception:
+        current_code = ""
+    if _count_check_calls(original_code) > 0 and _count_check_calls(current_code) == 0:
+        errors.append(
+            "修复后的脚本删除了原脚本中的全部 check(...) 业务校验；必须保留原有业务核对逻辑，不得靠删除校验来通过执行。"
+        )
+
+    produced_names = [str(item.get("name") or "") for item in produced if item.get("name")]
+    if not produced_names:
+        return errors
+
+    corpus = _original_step_text_corpus(original_step, original_code)
+
+    junk_files = [
+        name for name in produced_names
+        if any(marker in name.lower() and marker not in corpus for marker in _JUNK_FILENAME_MARKERS)
+    ]
+    if junk_files:
+        preview = "、".join(junk_files[:5]) + (f" 等 {len(junk_files)} 个" if len(junk_files) > 5 else "")
+        errors.append(
+            f"修复后的脚本输出了疑似临时/调试垃圾文件（{preview}），禁止将临时或调试文件加入 deliver_files。"
+        )
+
+    unmatched_files = [
+        name for name in produced_names
+        if any(marker in name.lower() for marker in _UNMATCHED_FILENAME_MARKERS)
+    ]
+    if unmatched_files:
+        triggered = {
+            marker
+            for name in unmatched_files
+            for marker in _UNMATCHED_FILENAME_MARKERS
+            if marker in name.lower()
+        }
+        preview = "、".join(unmatched_files[:5]) + (f" 等 {len(unmatched_files)} 个" if len(unmatched_files) > 5 else "")
+        if any(marker not in corpus for marker in triggered):
+            errors.append(
+                f"修复后的脚本新增了原流程不存在的未匹配兜底文件（{preview}），说明修复破坏了数据匹配逻辑；"
+                "请检查对照表读取、关联键清洗与原脚本逻辑，不得输出未匹配垃圾文件。"
+            )
+        elif len(unmatched_files) >= 3 and (len(unmatched_files) / len(produced_names) >= 0.3 or len(unmatched_files) >= 10):
+            ratio = len(unmatched_files) / len(produced_names)
+            errors.append(
+                f"修复后的脚本产出了大量未匹配文件（{len(unmatched_files)}/{len(produced_names)} 个，占比 {ratio:.0%}，如 {preview}），"
+                "说明修复破坏了原有的核对/匹配逻辑；请修复匹配键与对照表读取逻辑，若确实无法匹配请直接放弃修复而不是交付垃圾文件。"
+            )
+
+    return errors
 
 
 @dataclass
@@ -228,6 +403,7 @@ class RecipeRunner:
             "output_warnings": [],
             "failed_stage": "",  # input 输入不符 / step 某步修不好 / validation 运行校验不通过 / error 其他错误
             "repaired_steps": [],
+            "stage_timings": {},
             "duration_ms": 0,
         }
 
@@ -267,9 +443,13 @@ class RecipeRunner:
         try:
             await self._in_worker(self._copy_templates)
             if sources is not None:
+                load_started = time.perf_counter()
+                yield {"type": "run_stage", "run_id": self.report["run_id"], "stage": "loading_inputs",
+                       "message": f"正在读取 {len(self.recipe.inputs)} 个输入文件…"}
                 self._input_paths.update(source.path.resolve() for source in sources.values() if source.path is not None)
                 for event in await self._in_worker(self._load_inputs, sources):
                     yield event
+                self.report["stage_timings"]["load_inputs_ms"] = int((time.perf_counter() - load_started) * 1000)
             # 断点之后重跑仍须验证已保留的上游结果，不能绕过其原有业务规则。
             checkpoint_ok = True
             for checkpoint in self._checkpoints():
@@ -282,6 +462,7 @@ class RecipeRunner:
                     checkpoint_ok = False
                     break
             steps = [s for s in self.recipe.ordered_steps() if s.id >= start_step and (stop_step is None or s.id <= stop_step)]
+            steps_started = time.perf_counter()
             for step in steps if checkpoint_ok else []:
                 ok = True
                 async for event in self._run_step(step):
@@ -304,11 +485,16 @@ class RecipeRunner:
                         break
                 if not checkpoint_ok:
                     break
+            self.report["stage_timings"]["steps_ms"] = int((time.perf_counter() - steps_started) * 1000)
             finished_all = stop_step is None or stop_step >= max((s.id for s in self.recipe.ordered_steps()), default=0)
             if self.report["status"] == "running" and finished_all and output_path is not None:
+                write_started = time.perf_counter()
+                yield {"type": "run_stage", "run_id": self.report["run_id"], "stage": "writing_outputs",
+                       "message": "正在汇总并写出结果文件…"}
                 outputs = await self._in_worker(self.collect_outputs)
                 written = await self._in_worker(self.write_outputs, output_path, outputs) if outputs else []
                 self.report["outputs"] = written
+                self.report["stage_timings"]["write_outputs_ms"] = int((time.perf_counter() - write_started) * 1000)
                 contract_checks = self._delivery_contract_checks()
                 allows_zero_files = self._allows_zero_output_files()
                 intentionally_empty = (
@@ -329,7 +515,11 @@ class RecipeRunner:
                     raise ValueError("没有可以输出的结果：流程没有生成结果表或交付文件")
                 if self.output_path is not None:
                     yield {"type": "recipe_output", "path": str(self.output_path), "sheets": written}
+                val_started = time.perf_counter()
+                yield {"type": "run_stage", "run_id": self.report["run_id"], "stage": "validating",
+                       "message": "正在校验输出结果…"}
                 validation = await self._in_worker(self._validate_outputs, outputs, history)
+                self.report["stage_timings"]["validate_ms"] = int((time.perf_counter() - val_started) * 1000)
                 verification = self.report.pop("output_verification", [])
                 if verification:  # 回读实际生成的文件得到的核对结果，与业务校验一起汇总，失败不能当成通过
                     validation = self._validation_summary([*validation["checks"], *verification])
@@ -382,13 +572,14 @@ class RecipeRunner:
         missing = [i.alias for i in self.recipe.inputs if i.alias not in sources]
         if missing:
             raise RecipeInputError(f"缺少输入：{missing}（这个流程需要 {len(self.recipe.inputs)} 个输入）")
+        raw_cache: dict[Path, list[Any]] = {}
         for inp in self.recipe.inputs:
-            info = self._load_input(inp, sources[inp.alias])
+            info = self._load_input(inp, sources[inp.alias], raw_cache=raw_cache)
             self.report["inputs"].append(info)
             events.append({"type": "recipe_input", **info})
         return events
 
-    def _load_input(self, inp: RecipeInput, src: InputSource) -> dict[str, Any]:
+    def _load_input(self, inp: RecipeInput, src: InputSource, *, raw_cache: dict[Path, list[Any]] | None = None) -> dict[str, Any]:
         warnings: list[str] = []
         sheet: SheetData | None = None
         if src.path is not None and self._files is not None:
@@ -407,7 +598,7 @@ class RecipeRunner:
         else:
             if src.path is None:
                 raise RecipeInputError(f"输入「{inp.alias}」没有提供文件")
-            sheet = self._pick_sheet(inp, src)
+            sheet = self._pick_sheet(inp, src, raw_cache=raw_cache)
             df, sheet_name = sheet.df, sheet.name
         mapping = self._scoped_mapping(inp)
         df, renames = apply_field_mapping(df, mapping)
@@ -620,12 +811,52 @@ class RecipeRunner:
                 pass
             raise
 
-    def _pick_sheet(self, inp: RecipeInput, src: InputSource) -> SheetData:
+    async def _execute_with_progress(
+        self,
+        step: RecipeStep,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """执行单个步骤并在线程执行期间实时产出 recipe_step_progress 事件；最后一个内部事件携带 outcome。"""
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def _push_progress(payload: dict[str, Any]) -> None:
+            event = {"type": "recipe_step_progress", "run_id": self.report["run_id"],
+                     "step_id": step.id, "name": step.name, **payload}
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+            except RuntimeError:
+                pass
+
+        worker = asyncio.create_task(asyncio.to_thread(self._execute, step, _push_progress))
+        try:
+            while not worker.done():
+                get_task = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait({worker, get_task}, return_when=asyncio.FIRST_COMPLETED)
+                if get_task in done:
+                    yield get_task.result()
+                else:
+                    get_task.cancel()
+                    try:
+                        await get_task
+                    except asyncio.CancelledError:
+                        pass
+            while not queue.empty():
+                yield queue.get_nowait()
+            outcome = worker.result()
+            yield {"type": "_step_outcome", "outcome": outcome}
+        except asyncio.CancelledError:
+            self._cancel_event.set()
+            self.ws.interrupt()
+            try:
+                await worker
+            except Exception:
+                pass
+            raise
+
+    def _pick_sheet(self, inp: RecipeInput, src: InputSource, *, raw_cache: dict[Path, list[Any]] | None = None) -> SheetData:
         """选 sheet：指定的 > Recipe 记录的同名 sheet > 列重合度最高的；表头位置自动识别，不理想时用 Recipe 记录的位置再试。"""
         assert src.path is not None
-        sheets = read_workbook(src.path)
         expected = set(inp.expected_columns)
-
         mapping = self._scoped_mapping(inp)
 
         def score(sheet: SheetData) -> float:
@@ -635,19 +866,32 @@ class RecipeRunner:
             colmap, _ = match_columns(inp.expected_columns, [str(c) for c in mapped.columns], mapping)
             return len(colmap) / len(expected)
 
+        wanted = src.sheet or inp.sheet
+        sheets: list[SheetData] | None = None
+        if wanted:
+            # 已知目标工作表名时优先只解析该表，避免多 sheet 大工作簿无谓解析其余工作表。
+            try:
+                sheets = read_workbook(src.path, raw_cache=raw_cache, sheet_names=frozenset({wanted}))
+            except ReadError:
+                sheets = None
+        if sheets is None:
+            sheets = read_workbook(src.path, raw_cache=raw_cache)
+
         # 自动表头失败时先尝试已记录的位置，再判断候选歧义。
         if expected and inp.header:
             for index, sheet in enumerate(sheets):
                 if score(sheet) >= 0.5:
                     continue
                 try:
-                    retry = read_sheet(src.path, sheet.name, header_hint=inp.header)
-                    if score(retry) > score(sheet):
-                        sheets[index] = retry
+                    retry_list = read_workbook(
+                        src.path, header_hints={sheet.name: inp.header},
+                        raw_cache=raw_cache, sheet_names=frozenset({sheet.name}),
+                    )
+                    if retry_list and score(retry_list[0]) > score(sheet):
+                        sheets[index] = retry_list[0]
                 except ReadError:
                     pass
 
-        wanted = src.sheet or inp.sheet
         chosen = next((s for s in sheets if s.name == wanted), None) if wanted else None
         if chosen is None:
             scored = sorted(((score(s), s) for s in sheets), key=lambda item: item[0], reverse=True)
@@ -696,6 +940,7 @@ class RecipeRunner:
             return
         if step.kind == "python":
             step.params = script_params(step.params, title=step.name)
+        original_code = resolve_script_code(step.params) if step.kind == "python" else ""
         formula_name = self._formula_name(step.formula)
         yield {"type": "recipe_step_start", "step_id": step.id, "name": step.name, "formula": step.formula,
                "kind": step.kind, "formula_name": formula_name, "description": step.description,
@@ -704,13 +949,29 @@ class RecipeRunner:
         current = step
         attempts: list[dict[str, Any]] = []
         started = time.perf_counter()
+        cached_files_text: str | None = None
+        output_rules_text = self._output_rules_text(step)
         while True:
             try:
-                outcome = await self._in_worker(self._execute, current)
+                outcome: StepOutcome | None = None
+                async for ev in self._execute_with_progress(current):
+                    if ev.get("type") == "_step_outcome":
+                        outcome = ev["outcome"]
+                    else:
+                        yield ev
+                assert outcome is not None
                 assertions = self._check_assertions(current, outcome)
                 failed = [a for a in assertions if a["status"] == "fail" and a["severity"] == "error"]
                 if failed:
                     raise _AssertionFailure([a["message"] for a in failed])
+                if current.kind == "python":
+                    pending = self._pending_python.get(current.id)
+                    produced = list(pending["artifacts"]) if pending else []
+                    output_errors = _validate_python_step_outputs(
+                        step, original_code, current, produced, self._consumed_refs(),
+                    )
+                    if output_errors:
+                        raise _AssertionFailure(output_errors)
                 break
             except Exception as exc:  # 任何错误都进入修复流程（参数错、SQL 错、断言不通过…）
                 if current.kind == "python":
@@ -724,8 +985,12 @@ class RecipeRunner:
                 fixed = None
                 if self.repairer is not None and len(attempts) <= self.max_repair:
                     yield {"type": "recipe_repair", "step_id": step.id, "attempt": len(attempts), "status": "trying"}
-                    ctx = RepairContext(self.recipe, current, error, len(attempts), attempts, self._tables_text(current), self.library,
-                                        script_stderr=script_stderr)
+                    if cached_files_text is None:
+                        cached_files_text = await self._in_worker(self._repair_files_text, step)
+                    ctx = RepairContext(
+                        self.recipe, current, error, len(attempts), attempts, self._tables_text(current), self.library,
+                        script_stderr=script_stderr, files_text=cached_files_text, output_rules_text=output_rules_text,
+                    )
                     try:
                         fixed = await self.repairer.repair(ctx)
                     except Exception as repair_exc:  # 修复器本身出错（LLM 不可用等）
@@ -737,6 +1002,11 @@ class RecipeRunner:
                     yield {"type": "_step_failed"}
                     return
                 if fixed.kind == "python":
+                    # 无论哪种修复器实现，都强制保留原步骤声明的输出文件规则，避免契约被悄悄丢弃。
+                    if step.kind == "python":
+                        for key in ("output_files", "output_file_rules"):
+                            if key in step.params and key not in fixed.params:
+                                fixed.params[key] = deepcopy(step.params[key])
                     fixed.params = script_params(fixed.params, title=fixed.name)
                 if _same_step_content(fixed, current):
                     # 修复器交回来的步骤和刚才失败的完全一样：再执行一次只会得到同样的错误。
@@ -786,13 +1056,14 @@ class RecipeRunner:
         return available_tables, file_ref_map, resolved_files
 
     def _files_text(self, files: dict[str, Path]) -> str:
-        """为逻辑描述步骤生成本次可用文件的结构与样例摘要（已按脱敏副本读取）。"""
+        """为逻辑描述/修复步骤生成本次可用文件的结构、样例及合并单元格概览。"""
         if not files:
             return "（没有额外原始文件输入）"
         lines: list[str] = []
         for alias, path in files.items():
             suffix = path.suffix.lower()
             header = f"- 文件别名「{alias}」：{path.name}"
+            merged_by_sheet = _xlsx_merged_cells_summary(path)
             if suffix in {".xlsx", ".xlsm", ".xls", ".csv"}:
                 try:
                     sheets = read_workbook(path)
@@ -800,8 +1071,13 @@ class RecipeRunner:
                     for sheet in sheets[:6]:
                         cols = "、".join(str(c) for c in sheet.df.columns[:25])
                         sample = frame_to_text(sheet.df, limit=5) if len(sheet.df) else "（空表）"
+                        merges = merged_by_sheet.get(sheet.name) or []
+                        merge_note = ""
+                        if merges:
+                            shown = "、".join(merges[:10]) + (f" 等共 {len(merges)} 处" if len(merges) > 10 else "")
+                            merge_note = f" | 合并单元格：{shown}"
                         sheet_parts.append(
-                            f"  · 工作表「{sheet.name}」：{len(sheet.df)} 行 × {len(sheet.df.columns)} 列 | 列：{cols}\n{sample}"
+                            f"  · 工作表「{sheet.name}」：{len(sheet.df)} 行 × {len(sheet.df.columns)} 列{merge_note} | 列：{cols}\n{sample}"
                         )
                     if len(sheets) > 6:
                         sheet_parts.append(f"  · 其余 {len(sheets) - 6} 个工作表已省略")
@@ -811,6 +1087,32 @@ class RecipeRunner:
                     lines.append(f"{header}（预览结构失败：{exc}；可在 Python 中直接通过 files[{alias!r}] 读取）")
                     continue
             lines.append(f"{header}（可通过 files[{alias!r}] 读取）")
+        return "\n".join(lines)
+
+    def _repair_files_text(self, step: RecipeStep) -> str:
+        """为步骤修复提供本步实际引用的原始文件结构与合并区域，避免修复器对文件结构盲改。"""
+        available = {**self._file_inputs, **{item["ref"]: Path(item["path"]) for item in self.report["artifacts"]}}
+        declared = step.params.get("input_files") if isinstance(step.params.get("input_files"), dict) else {}
+        resolved: dict[str, Path] = {}
+        for alias, ref in declared.items():
+            path = available.get(ref)
+            if path is not None and path.is_file():
+                resolved[str(alias)] = path
+        if not resolved:
+            return ""
+        return self._files_text(resolved)
+
+    def _output_rules_text(self, step: RecipeStep) -> str:
+        """格式化原步骤声明的期望输出文件规则与样例命名，供修复器严格遵守。"""
+        rules = step_output_file_rules(
+            step.output, step.params, consumed_refs=self._consumed_refs(), include_legacy_fixed=True,
+        )
+        if not rules:
+            return ""
+        lines = []
+        for rule in rules:
+            desc = f"（{rule.description}）" if rule.description else ""
+            lines.append(f"- {rule_display_name(rule)}：{rule_summary_text(rule)}{desc}")
         return "\n".join(lines)
 
     async def _run_logic_step(self, step: RecipeStep) -> AsyncIterator[dict[str, Any]]:
@@ -895,7 +1197,13 @@ class RecipeRunner:
                         "formula": candidate.formula,
                         "params": candidate.params,
                     }
-                outcome = await self._in_worker(self._execute, candidate)
+                outcome = None
+                async for ev in self._execute_with_progress(candidate):
+                    if ev.get("type") == "_step_outcome":
+                        outcome = ev["outcome"]
+                    else:
+                        yield ev
+                assert outcome is not None
                 assertions = self._check_assertions(step, outcome)
                 failed_assertions = [a for a in assertions if a["status"] == "fail" and a["severity"] == "error"]
                 if failed_assertions:
@@ -1060,15 +1368,15 @@ class RecipeRunner:
                               "intermediate": True})
         return snapshots
 
-    def _execute(self, step: RecipeStep) -> StepOutcome:
+    def _execute(self, step: RecipeStep, on_progress: Callable[[dict[str, Any]], None] | None = None) -> StepOutcome:
         if step.kind == "python":
-            return self._execute_python(step)
+            return self._execute_python(step, on_progress=on_progress)
         return apply_formula(
             self.ws, self.library, step.formula, step.params, step.output,
             label=step.name, created_by=f"step_{step.id}", description=step.description,
         )
 
-    def _execute_python(self, step: RecipeStep) -> StepOutcome:
+    def _execute_python(self, step: RecipeStep, *, on_progress: Callable[[dict[str, Any]], None] | None = None) -> StepOutcome:
         """执行已保存脚本；成功后先暂存，断言通过才把文件加入可恢复的产物清单。"""
         self._script_results.pop(step.id, None)
         refs = step_table_refs(step, self.library)
@@ -1094,7 +1402,10 @@ class RecipeRunner:
             if step.params.get("workbook_export") is not None:
                 result = self._export_workbook(step, directory)
             else:
-                result = execute_script(resolve_script_code(step.params), tables, files, directory, cancel_event=self._cancel_event)
+                result = execute_script(
+                    resolve_script_code(step.params), tables, files, directory,
+                    cancel_event=self._cancel_event, on_progress=on_progress,
+                )
             self._script_results[step.id] = result
             if not result.ok:
                 raise ValueError(result.error or "Python 脚本执行失败")
@@ -1246,7 +1557,8 @@ class RecipeRunner:
                 if len(paths) <= 20:
                     checks.extend(file_is_openable(path) for path in paths)
                 else:
-                    open_results = [file_is_openable(path) for path in paths]
+                    deep_indices = set(range(15)) | set(range(len(paths) - 5, len(paths)))
+                    open_results = [file_is_openable(path, fast=idx not in deep_indices) for idx, path in enumerate(paths)]
                     failed = [item for item in open_results if item["status"] != "pass"]
                     if failed:
                         checks.extend(failed[:20])

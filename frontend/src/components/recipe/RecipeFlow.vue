@@ -5,7 +5,7 @@ const openedFlows = new Set<symbol>()
 
 <script setup lang="ts">
 /** A flow stays on its page: shared canvas, fullscreen layer, resource inspector; fullscreen executes directly on flowchart nodes and resets on close. */
-import { Check, ChevronDown, CircleAlert, Download, Eye, Folder, LoaderCircle, LocateFixed, Maximize2, MessageCircleMore, MessageSquare, Minus, Play, Plus, RotateCcw, Square, X } from '@lucide/vue'
+import { Check, ChevronDown, CircleAlert, Download, Eye, Folder, LoaderCircle, LocateFixed, Maximize2, MessageCircleMore, MessageSquare, Minus, Play, Plus, RotateCcw, Square, SquareArrowOutUpRight, X } from '@lucide/vue'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -525,7 +525,8 @@ async function executeFullscreen(indices: number[]) {
         label: fsItems.value.length > 1 ? item.label || undefined : undefined,
       }, (e) => {
         if (gen !== fsGeneration) return
-        if (e.type.startsWith('recipe_')) applyRecipeEvent(item.progress, e)
+        if (e.type.startsWith('recipe_') || e.type === 'run_created' || e.type === 'run_stage') applyRecipeEvent(item.progress, e)
+        else if (e.type === 'activity' && e.text) item.progress.stageMessage = String(e.text)
         else if (e.type === 'file') {
           const file = { file_id: e.file_id, filename: e.filename, download_url: e.download_url, sheets: e.sheets }
           addProgressFile(item.progress, file)
@@ -792,10 +793,22 @@ onBeforeUnmount(() => {
                   <CircleAlert v-else-if="fsViewFailed" class="size-3.5 shrink-0 text-error" />
                   <Check v-else-if="fsCompleted === fsFlow.steps.length" class="size-3.5 shrink-0 text-success" />
                   <span class="truncate font-medium text-ink">
-                    {{ fsCurrentStep?.name || (fsViewFailed ? '执行失败' : fsViewRunning ? '正在生成结果' : fsCompleted === fsFlow.steps.length ? '执行完成' : '等待执行') }}
+                    {{ fsViewItem?.progress.stageMessage || fsCurrentStep?.name || (fsViewFailed ? '执行失败' : fsViewRunning ? '正在生成结果' : fsCompleted === fsFlow.steps.length ? '执行完成' : '等待执行') }}
                   </span>
                   <span v-if="fsViewFailed && !fsViewRunning && fsErrorText" class="hidden max-w-[200px] truncate text-error sm:inline" :title="fsErrorText">{{ fsErrorText }}</span>
                   <span class="shrink-0 tabular-nums text-faint">{{ fsCompleted }}/{{ fsFlow.steps.length }}</span>
+                  <template v-if="fsViewItem?.progress.runId">
+                    <span class="h-3.5 w-px shrink-0 bg-line" />
+                    <RouterLink
+                      :to="{ name: 'run-detail', params: { runId: fsViewItem.progress.runId } }"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="flow-hud-btn"
+                      title="在新标签页查看完整执行详情与日志"
+                    >
+                      详情<SquareArrowOutUpRight class="size-3" />
+                    </RouterLink>
+                  </template>
 
                   <template v-if="fsItems.length > 1">
                     <span class="h-3.5 w-px shrink-0 bg-line" />

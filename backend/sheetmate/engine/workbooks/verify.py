@@ -65,8 +65,10 @@ def _describe(mismatches: list[str], total: int) -> str:
     return shown + (f"；另有 {total - MAX_REPORTED} 处" if total > MAX_REPORTED else "")
 
 
-def file_is_openable(path: Path) -> dict[str, Any]:
-    """交付的 Excel 或压缩包文件必须能被重新打开（脚本直接生成的文件也走这个检查）。"""
+def file_is_openable(path: Path, *, fast: bool = False) -> dict[str, Any]:
+    """交付的 Excel 或压缩包文件必须能被重新打开（脚本直接生成的文件也走这个检查）。
+
+    fast=True 用于大批量（>20 个）Excel 交付的快速结构校验，避免逐个用 openpyxl 重复全量解析。"""
     suffix = path.suffix.lower()
     if suffix == ".zip":
         try:
@@ -77,6 +79,15 @@ def file_is_openable(path: Path) -> dict[str, Any]:
             return _check("auto_file_openable", f"「{path.name}」可打开", "fail", f"生成的压缩包无法打开：{exc}")
         return _check("auto_file_openable", f"「{path.name}」可打开", "pass")
     if suffix not in _EXCEL_SUFFIXES:
+        return _check("auto_file_openable", f"「{path.name}」可打开", "pass")
+    if fast:
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = {entry.filename for entry in archive.infolist()}
+                if "[Content_Types].xml" not in names or "xl/workbook.xml" not in names:
+                    return _check("auto_file_openable", f"「{path.name}」可打开", "fail", "生成的 Excel 内部结构不完整")
+        except Exception as exc:
+            return _check("auto_file_openable", f"「{path.name}」可打开", "fail", f"生成的文件无法重新打开：{exc}")
         return _check("auto_file_openable", f"「{path.name}」可打开", "pass")
     try:
         workbook = openpyxl.load_workbook(path, read_only=True)

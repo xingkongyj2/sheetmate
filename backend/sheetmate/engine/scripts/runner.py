@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -414,7 +415,21 @@ def _validate_zip_output(path: Path) -> None:
         raise ValueError("脚本生成的 zip 压缩包无法读取，请修复后重新生成") from exc
 
 
-def _validate_output(path: Path) -> None:
+def _validate_excel_fast(path: Path) -> None:
+    """大批量 Excel 输出的轻量级结构校验（zip 完整性 + 核心 XML 存在 + 大小边界），与 zip 内批量校验口径一致。"""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            entries = archive.infolist()
+            if len(entries) > 10_000 or sum(entry.file_size for entry in entries) > 256 * 1024 * 1024:
+                raise ValueError("Excel 解压后的内容超过校验上限")
+            names = {entry.filename for entry in entries}
+            if "[Content_Types].xml" not in names or "xl/workbook.xml" not in names:
+                raise ValueError(f"脚本生成的 Excel「{path.name}」结构不完整")
+    except (zipfile.BadZipFile, KeyError, OSError) as exc:
+        raise ValueError("脚本生成的 Excel 文件无法读取，请修复后重新生成") from exc
+
+
+def _validate_output(path: Path, *, deep_excel: bool = True) -> None:
     suffix = path.suffix.lower()
     if path.is_symlink() or not path.is_file() or suffix not in _OUTPUT_SUFFIXES:
         raise ValueError("脚本输出只能是普通的 xlsx、xlsm、csv 或 zip 文件，不能是目录或符号链接")
@@ -431,12 +446,57 @@ def _validate_output(path: Path) -> None:
                 if index > MAX_ROWS + 1 or len(row) > MAX_COLUMNS or cells > MAX_CELLS:
                     raise ValueError("输出 CSV 超过行数、列数或单元格上限")
         return
-    _validate_excel_source(path)
+    if deep_excel:
+        _validate_excel_source(path)
+    else:
+        _validate_excel_fast(path)
+
+
+def _read_tail_text(path: Path, max_bytes: int, root_str: str) -> str:
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return ""
+        with path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            raw = handle.read(max_bytes)
+        return raw.decode("utf-8", errors="replace").replace(root_str, "<脚本临时目录>")
+    except OSError:
+        return ""
+
+
+def _count_output_files(output_root: Path) -> int:
+    try:
+        return sum(1 for entry in os.scandir(output_root) if entry.is_file(follow_symlinks=False))
+    except OSError:
+        return 0
+
+
+def _process_rss_bytes(pid: int) -> int | None:
+    if sys.platform == "darwin":
+        try:
+            rss = subprocess.run(["/bin/ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=1)
+            if rss.stdout.strip().isdigit():
+                return int(rss.stdout.strip()) * 1024
+        except (OSError, subprocess.SubprocessError):
+            return None
+    elif sys.platform.startswith("linux"):
+        try:
+            for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+        except OSError:
+            return None
+    return None
 
 
 def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, Path], output_dir: Path, *,
                    timeout_seconds: float | None = None, max_deliver_files: int | None = None,
-                   cancel_event: threading.Event | None = None) -> ScriptResult:
+                   cancel_event: threading.Event | None = None,
+                   on_progress: Callable[[dict[str, Any]], None] | None = None) -> ScriptResult:
     """脚本在临时目录中执行；只有全程成功且结构合法的输出才复制到 output_dir。"""
     started = time.monotonic()
     outcome = ScriptResult()
@@ -539,11 +599,18 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
                 process = subprocess.Popen(command, cwd=root, env=environment, stdin=subprocess.DEVNULL,
                                            stdout=stdout, stderr=stderr, **options)
                 last_resource_check = time.monotonic()
+                last_progress_emit = started
+                last_sig: tuple[int, int, int] = (0, 0, 0)
+                rss_bytes: int | None = None
+                output_root = root / "outputs"
+                root_str = str(root)
                 try:
                     while process.poll() is None:
                         if interrupted():
                             break
-                        if _regular_size(stdout_path) + _regular_size(stderr_path) > MAX_LOG_BYTES:
+                        out_size = _regular_size(stdout_path)
+                        err_size = _regular_size(stderr_path)
+                        if out_size + err_size > MAX_LOG_BYTES:
                             outcome.status, outcome.error = "output_limit", "脚本日志过多，请只打印摘要"
                             break
                         now_tick = time.monotonic()
@@ -553,11 +620,29 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
                             if total_bytes > temp_limit:
                                 outcome.status, outcome.error = "output_limit", "脚本临时输出超过大小上限"
                                 break
-                            if sys.platform == "darwin":
-                                rss = subprocess.run(["/bin/ps", "-o", "rss=", "-p", str(process.pid)], capture_output=True, text=True, timeout=1)
-                                if rss.stdout.strip().isdigit() and int(rss.stdout.strip()) * 1024 > MAX_RSS_BYTES:
-                                    outcome.status, outcome.error = "memory_limit", "脚本内存使用超过上限，请分批处理"
-                                    break
+                            rss_bytes = _process_rss_bytes(process.pid)
+                            if sys.platform == "darwin" and rss_bytes is not None and rss_bytes > MAX_RSS_BYTES:
+                                outcome.status, outcome.error = "memory_limit", "脚本内存使用超过上限，请分批处理"
+                                break
+                        if on_progress is not None:
+                            since_emit = now_tick - last_progress_emit
+                            if since_emit >= 0.4:
+                                out_files = _count_output_files(output_root)
+                                sig = (out_size, err_size, out_files)
+                                if since_emit >= 1.2 or sig != last_sig:
+                                    last_progress_emit = now_tick
+                                    last_sig = sig
+                                    try:
+                                        on_progress({
+                                            "phase": "running",
+                                            "elapsed_ms": int((now_tick - started) * 1000),
+                                            "stdout_tail": _read_tail_text(stdout_path, 4096, root_str) if out_size else "",
+                                            "stderr_tail": _read_tail_text(stderr_path, 2048, root_str) if err_size else "",
+                                            "output_file_count": out_files,
+                                            **({"rss_mb": round(rss_bytes / (1024 * 1024), 1)} if rss_bytes is not None else {}),
+                                        })
+                                    except Exception:
+                                        pass
                         time.sleep(0.05)
                 finally:
                     if process.poll() is None:
@@ -606,10 +691,28 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
             outputs = [output_root / name for name in selected]
             # 脚本本体已经跑完；后续输出校验与复制使用独立宽裕时限，避免批量生成 100+ 文件在校验阶段被误判超时。
             post_deadline = time.monotonic() + max(120.0, effective_timeout)
-            for path in outputs:
+            if len(outputs) <= MAX_ZIP_OPENPYXL_CHECK:
+                deep_indices = set(range(len(outputs)))
+            else:
+                head = min(15, MAX_ZIP_OPENPYXL_CHECK)
+                tail = max(0, MAX_ZIP_OPENPYXL_CHECK - head)
+                deep_indices = set(range(head)) | set(range(len(outputs) - tail, len(outputs)))
+            for idx, path in enumerate(outputs):
                 if interrupted(post_deadline):
                     return outcome
-                _validate_output(path)
+                _validate_output(path, deep_excel=idx in deep_indices)
+                if on_progress is not None and len(outputs) > 5 and (idx == 0 or (idx + 1) % 5 == 0 or idx + 1 == len(outputs)):
+                    try:
+                        on_progress({
+                            "phase": "validating_outputs",
+                            "elapsed_ms": int((time.monotonic() - started) * 1000),
+                            "done": idx + 1,
+                            "total": len(outputs),
+                            "filename": path.name,
+                            "output_file_count": len(outputs),
+                        })
+                    except Exception:
+                        pass
             if interrupted(post_deadline):
                 return outcome
             if sum(path.lstat().st_size for path in outputs) > MAX_OUTPUT_TOTAL_BYTES:

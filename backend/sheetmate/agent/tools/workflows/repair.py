@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from typing import Any
 
@@ -15,6 +16,45 @@ from sheetmate.engine.scripts.store import resolve_script_code
 from sheetmate.recipe.execution.runner import RepairContext
 from sheetmate.recipe.definition.schema import RecipeStep
 
+# 修复 Python 步骤时必须优先保留的契约字段，防止 AI 重写 params 时悄悄抹掉输出规则或输入绑定。
+_PYTHON_CONTRACT_KEYS = ("output_files", "output_file_rules", "file_tables", "table_bindings")
+_PYTHON_DEFAULT_KEYS = ("input_tables", "input_files", "output_tables", "script_title", "script_filename")
+
+
+def _apply_code_patches(original_code: str, patches: Any) -> str | None:
+    """将模型返回的局部替换补丁顺序应用到原脚本；全部命中且产生实质变化才返回新代码。"""
+    if not original_code or not isinstance(patches, list) or not patches:
+        return None
+    updated = original_code
+    for item in patches:
+        if not isinstance(item, dict):
+            return None
+        old = item.get("old")
+        new = item.get("new")
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            return None
+        if old in updated:
+            updated = updated.replace(old, new, 1)
+            continue
+        # 宽松兜底：忽略行尾空白差异匹配连续多行
+        old_lines = [line.rstrip() for line in old.splitlines()]
+        cur_lines = updated.splitlines()
+        cur_norm = [line.rstrip() for line in cur_lines]
+        matched_at = -1
+        span = len(old_lines)
+        if span > 0:
+            for idx in range(0, len(cur_norm) - span + 1):
+                if cur_norm[idx : idx + span] == old_lines:
+                    matched_at = idx
+                    break
+        if matched_at < 0:
+            return None
+        replacement_lines = new.splitlines()
+        cur_lines[matched_at : matched_at + span] = replacement_lines
+        trailing_newline = "\n" if updated.endswith("\n") else ""
+        updated = "\n".join(cur_lines) + trailing_newline
+    return updated if updated != original_code else None
+
 
 class LLMStepRepairer:
     def __init__(self, llm: Any):
@@ -23,12 +63,14 @@ class LLMStepRepairer:
     async def repair(self, ctx: RepairContext) -> RecipeStep | None:
         step = ctx.step
         params = dict(step.params)
+        original_code = ""
         if step.kind == "python":
             # 只在修复上下文按需读取代码，运行记录和节点仍保存脚本文件引用。
             try:
-                params["code"] = resolve_script_code(params)
+                original_code = resolve_script_code(params)
+                params["code"] = original_code
             except (OSError, ValueError):
-                pass
+                original_code = ""
         try:
             spec_text = _formula_text(ctx, step.formula)
         except ValueError:
@@ -48,7 +90,9 @@ class LLMStepRepairer:
             ),
             error=ctx.error + (f"\n\nPython 错误栈（末尾）：\n{ctx.script_stderr[-8000:]}" if ctx.script_stderr else ""),
             history=history,
-            tables=ctx.tables_text,
+            tables=ctx.tables_text or "（无工作区数据表输入）",
+            files=ctx.files_text or "（无原始文件输入）",
+            output_rules=ctx.output_rules_text or "（无显式输出文件规则）",
             formula=spec_text,
             catalog="、".join(ctx.library.ids()),
             recipe=_recipe_outline(ctx),
@@ -63,9 +107,35 @@ class LLMStepRepairer:
             formula = "custom_sql"
         if formula != "python_script" and not ctx.library.has(formula):
             formula = step.formula
-        params = result.get("params")
-        if not isinstance(params, dict) or not params:
-            return None
+
+        raw_params = result.get("params")
+        patched_code = (
+            _apply_code_patches(original_code, result.get("code_patches"))
+            if formula == "python_script" and step.kind == "python" and original_code
+            else None
+        )
+        if patched_code is not None:
+            merged_params = deepcopy(step.params)
+            if isinstance(raw_params, dict):
+                for key, value in raw_params.items():
+                    if key not in _PYTHON_CONTRACT_KEYS and key not in {"code", "script_id"}:
+                        merged_params[key] = value
+            merged_params.pop("script_id", None)
+            merged_params["code"] = patched_code
+            params = merged_params
+        else:
+            if not isinstance(raw_params, dict) or not raw_params:
+                return None
+            params = dict(raw_params)
+            if formula == "python_script" and step.kind == "python":
+                # 严格保留原步骤的输出契约与默认输入/表绑定，防止模型漏写导致契约失效。
+                for key in _PYTHON_CONTRACT_KEYS:
+                    if key in step.params:
+                        params[key] = deepcopy(step.params[key])
+                for key in _PYTHON_DEFAULT_KEYS:
+                    if key in step.params and key not in params:
+                        params[key] = deepcopy(step.params[key])
+
         supplied = _public_detail(result.get("explanation"), 2400)
         changes = _business_changes(step, formula, params, ctx)
         targets = _repair_targets(step, params, ctx)
