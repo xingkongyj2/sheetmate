@@ -70,6 +70,35 @@ def save_recipe(db: Session, recipe: Recipe, *, conversation_id: str | None = No
     return record
 
 
+def overwrite_recipe_in_place(db: Session, recipe: Recipe) -> RecipeRecord:
+    """原地覆盖原流程记录（保持版本号不变，直接替换步骤参数与脚本引用，不产生新版本）。"""
+    recipe.name = shorten_recipe_name(recipe.name)
+    record = get_record(db, recipe.id, recipe.version)
+    previous_mapping = (record.body or {}).get("field_mapping", {})
+    recipe.version = record.version
+    recipe.updated_at = now().isoformat()
+    record.name = recipe.name
+    record.body = recipe.to_dict()
+    record.updated_at = now()
+    db.flush()
+    if record.customer_id:
+        customer = db.get(Customer, record.customer_id)
+        if customer is not None:
+            ensure_primary_recipe(db, customer)
+            profile = ensure_profile(db, record)
+            from sheetmate.services.memory.field_mappings import upsert_field_mapping
+            for standard, aliases in recipe.field_mapping.items():
+                additions = [alias for alias in aliases if alias not in previous_mapping.get(standard, [])]
+                if additions:
+                    upsert_field_mapping(db, record.customer_id, standard, additions,
+                                         source="ai", recipe_id=record.recipe_id)
+            if profile.summary_by != "human":
+                profile.summary = ""
+                profile.summary_updated_at = None
+    _bind_scripts(record)
+    return record
+
+
 def _definition(recipe: Recipe) -> dict[str, Any]:
     """忽略运行时间和校验摘要，比较用户保存的处理定义。"""
     body = recipe.to_dict()

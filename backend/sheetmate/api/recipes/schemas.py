@@ -23,7 +23,7 @@ class RunBody(BaseModel):
     inputs: dict[str, str] | None = None
     allow_repair: bool = True
     version: int | None = None
-    save_recipe: bool = False
+    save_recipe: bool = True      # 重跑触发 AI 修复且校验通过后，直接覆盖更新原流程/脚本（不新增版本）
     scoped: bool = False          # 客户页「执行」发起：输入输出只记在这次执行里，不进文件页
     label: str | None = None      # 结果文件名里带上的标识（批量执行时用输入文件名区分每次的结果）
 

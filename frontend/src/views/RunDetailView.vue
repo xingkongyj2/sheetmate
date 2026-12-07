@@ -411,6 +411,18 @@ function applyStreamEvent(raw: AgentEvent) {
     case 'error':
       pushTimeline({ ts, elapsed_ms: elapsedMs, kind: 'error', level: 'error', title: String(raw.content || '执行出错') })
       break
+    case 'recipe_saved':
+      pushTimeline({
+        ts,
+        elapsed_ms: elapsedMs,
+        kind: 'recipe_saved',
+        level: 'info',
+        title: raw.overwritten
+          ? `自动修复已直接覆盖原流程/脚本（v${raw.version ?? ''}）`
+          : `自动修复已更新至流程 v${raw.version ?? ''}`,
+        detail: { recipe_id: raw.recipe_id, version: raw.version, overwritten: Boolean(raw.overwritten) },
+      })
+      break
     case 'recipe_run_done': {
       activeStepProgress.value = null
       liveStage.value = 'finished'
@@ -744,7 +756,7 @@ const allTimeline = computed<RunTimelineEntry[]>(() => {
 const filteredTimeline = computed(() => {
   const q = logQuery.value.trim().toLowerCase()
   return allTimeline.value.filter((entry) => {
-    if (logFilter.value === 'stages' && !['stage', 'input', 'validation', 'run_done'].includes(entry.kind)) return false
+    if (logFilter.value === 'stages' && !['stage', 'input', 'validation', 'recipe_saved', 'run_done'].includes(entry.kind)) return false
     if (logFilter.value === 'steps' && !['step_start', 'step_done', 'step_error'].includes(entry.kind)) return false
     if (logFilter.value === 'ai' && !['ai', 'repair', 'privacy'].includes(entry.kind)) return false
     if (logFilter.value === 'errors' && entry.level === 'info') return false
@@ -848,6 +860,7 @@ const KIND_BADGE: Record<string, string> = {
   ai: 'AI',
   privacy: '脱敏',
   validation: '校验',
+  recipe_saved: '流程更新',
   activity: '提示',
   error: '错误',
   run_done: '结束',

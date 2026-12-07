@@ -521,6 +521,7 @@ async function executeFullscreen(indices: number[]) {
         file_ids: fileIds,
         inputs: item.mapping,
         allow_repair: true,
+        save_recipe: true,
         scoped: true,
         label: fsItems.value.length > 1 ? item.label || undefined : undefined,
       }, (e) => {

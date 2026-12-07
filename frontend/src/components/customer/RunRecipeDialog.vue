@@ -216,7 +216,7 @@ async function execute(indices: number[]) {
       item.files = []
       const fileIds = [...new Set(Object.values(item.mapping).map((key) => key.split('::')[0]))]
       const handle = recipeApi.run(props.recipe.recipe_id, {
-        file_ids: fileIds, inputs: item.mapping, allow_repair: allowRepair.value,
+        file_ids: fileIds, inputs: item.mapping, allow_repair: allowRepair.value, save_recipe: allowRepair.value,
         scoped: true, label: items.value.length > 1 ? item.label || undefined : undefined,
       }, (e) => {
         if (e.type.startsWith('recipe_') || e.type === 'run_created' || e.type === 'run_stage') applyRecipeEvent(item.progress, e)
@@ -405,6 +405,7 @@ const singleBanner = computed<{ tone: BannerTone; title: string; desc: string }>
   const summaryParts = [
     totalSteps ? `${totalSteps} 个节点全部完成` : '',
     outputFiles.value.length ? `已生成 ${outputFiles.value.length} 个结果文件` : '',
+    progress.value.saved ? '修复已覆盖更新原流程' : '',
   ].filter(Boolean)
   if (progress.value.runStatus === 'warning' || validationIssues.value.length) {
     return {
@@ -802,10 +803,10 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
           <button v-if="multi && pendingSamples.length > 1" type="button" class="btn-text px-1 text-xs" @click="useAllSamples">全部使用样例</button>
           <label
             class="inline-flex cursor-pointer select-none items-center gap-1.5 text-xs text-mute hover:text-ink"
-            title="开启后：正常纯本地直接跑录制脚本，仅在报错时尝试 AI 局部修复；关闭后：报错立刻停止，绝不改写脚本。"
+            title="开启后：正常纯本地直接跑录制脚本，报错时由 AI 局部修复；校验通过后直接覆盖原流程/脚本（不新增版本），下次重跑直接复用。关闭后：报错立刻停止。"
           >
             <input v-model="allowRepair" type="checkbox" class="size-3.5 accent-ink" />
-            <span>出错时 AI 修复</span>
+            <span>出错时 AI 修复并覆盖原流程</span>
           </label>
         </div>
         <button class="btn-line" @click="emit('close')">取消</button>

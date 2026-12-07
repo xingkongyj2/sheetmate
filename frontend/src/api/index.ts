@@ -352,7 +352,7 @@ export const recipeApi = {
   match: async (id: string, fileIds: string[]) =>
     (await http.post<{ inputs: { alias: string; kind?: 'table' | 'file'; description: string; file_pattern: string; required_columns: string[]; match: { key: string; score: number; filename: string; sheet: string | null } | null }[]; candidates: { key: string; kind?: 'table' | 'file'; filename: string; sheet: string | null; rows: number }[] }>(
       `/recipes/${id}/match`, { file_ids: fileIds })).data,
-  run: (id: string, body: { file_ids: string[]; inputs?: Record<string, string>; allow_repair?: boolean; version?: number; scoped?: boolean; label?: string }, onEvent: (e: AgentEvent) => void) =>
+  run: (id: string, body: { file_ids: string[]; inputs?: Record<string, string>; allow_repair?: boolean; save_recipe?: boolean; version?: number; scoped?: boolean; label?: string }, onEvent: (e: AgentEvent) => void) =>
     postStream(`/recipes/${id}/run`, body, onEvent),
   /** 修改流程名称：原地改名，不产生新版本（所有版本里的名字一起改）；名称没变时 saved 为 false。 */
   rename: async (id: string, name: string) =>

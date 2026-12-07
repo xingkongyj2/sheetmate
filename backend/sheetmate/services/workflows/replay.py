@@ -441,7 +441,7 @@ def match(user: User, recipe_id: str, file_ids: list[str]) -> dict[str, Any]:
 
 
 def start_replay(user: User, recipe_id: str, *, file_ids: list[str], inputs: dict[str, str] | None = None,
-                 allow_repair: bool = True, version: int | None = None, save_recipe: bool = False,
+                 allow_repair: bool = True, version: int | None = None, save_recipe: bool = True,
                  scoped: bool = False, label: str | None = None) -> Job:
     with session_scope() as db:
         recipe = _load_recipe_for_user(db, user, recipe_id, version)
@@ -615,7 +615,7 @@ def start_replay(user: User, recipe_id: str, *, file_ids: list[str], inputs: dic
                     event = {**event, "recipe_persisted": not runner.recipe_changed}
                 await telemetry.emit(event)
             await _finish(telemetry, user.id, runner, runner.output_path or out_path, note="执行时自动修复",
-                          save_recipe=save_recipe, label=label,
+                          save_recipe=save_recipe, overwrite_recipe=True, label=label,
                           customer_id=run_customer_id, conversation_id=run_conversation_id)
             return runner
 
@@ -806,7 +806,7 @@ async def _persist_failure(
 
 
 async def _finish(telemetry: _RunTelemetry, user_id: int, runner: RecipeRunner, out_path: Path, note: str, *, save_recipe: bool = False,
-                  label: str = "", customer_id: str | None = None, conversation_id: str | None = None) -> None:
+                  overwrite_recipe: bool = False, label: str = "", customer_id: str | None = None, conversation_id: str | None = None) -> None:
     """登记本次输出和执行快照；只有用户要求时才把变更存为重复流程。"""
     report = runner.report
     prepared_script_files: list[dict[str, Any]] | None = None
@@ -862,9 +862,30 @@ async def _finish(telemetry: _RunTelemetry, user_id: int, runner: RecipeRunner, 
             runner.recipe.metadata["last_run"] = {"run_id": run.id, "status": report.get("status")}
             saved_brief = None
             if save_recipe is True and runner.recipe_changed and report["status"] in {"success", "warning"} and not (run.validation or {}).get("recipe_deleted"):
-                runner.recipe.metadata["version_note"] = note
-                saved_brief = recipe_service.recipe_brief(recipe_service.save_recipe(db, runner.recipe))
-                report["recipe_version"] = saved_brief["version"]
+                repaired_steps = report.get("repaired_steps") or []
+                step_hint = f"（第 {'、'.join(str(s) for s in repaired_steps)} 步）" if repaired_steps else ""
+                if overwrite_recipe:
+                    runner.recipe.metadata["last_repair_note"] = f"{note}{step_hint}"
+                    saved_record = recipe_service.overwrite_recipe_in_place(db, runner.recipe)
+                    saved_brief = recipe_service.recipe_brief(saved_record)
+                    report["recipe_version"] = saved_brief["version"]
+                    telemetry.execution_meta["overwrote_recipe"] = True
+                    telemetry.execution_meta["saved_version"] = saved_brief["version"]
+                    telemetry._record_timeline(
+                        "recipe_saved",
+                        f"自动修复已直接覆盖原流程/脚本（v{saved_brief['version']}），后续重跑将直接使用修复后的逻辑",
+                        detail={"recipe_id": saved_brief["recipe_id"], "version": saved_brief["version"], "overwritten": True},
+                    )
+                else:
+                    runner.recipe.metadata["version_note"] = f"{note}{step_hint}"
+                    saved_brief = recipe_service.recipe_brief(recipe_service.save_recipe(db, runner.recipe))
+                    report["recipe_version"] = saved_brief["version"]
+                    telemetry.execution_meta["saved_version"] = saved_brief["version"]
+                    telemetry._record_timeline(
+                        "recipe_saved",
+                        f"自动修复已更新至流程 v{saved_brief['version']}，后续重跑将直接使用修复后的版本",
+                        detail={"recipe_id": saved_brief["recipe_id"], "version": saved_brief["version"], "overwritten": False},
+                    )
             metrics = None
             infos: list[dict[str, Any]] = []
             if reviewable:
@@ -900,12 +921,19 @@ async def _finish(telemetry: _RunTelemetry, user_id: int, runner: RecipeRunner, 
                 item["alias"]: {"file_id": item.get("file_id") or (item.get("source") or {}).get("file_id"),
                                 "sheet": item.get("sheet")} for item in report.get("inputs", [])}
             run.validation = {**(run.validation or {}), "recipe_snapshot": snapshot.to_dict()}
+            if saved_brief and overwrite_recipe:
+                from sheetmate.services.scripts.cleanup import queue_unreferenced_scope_scripts
+                queue_unreferenced_scope_scripts(
+                    db,
+                    customer_ids={run.customer_id} if run.customer_id else None,
+                    conversation_ids={run.conversation_id} if run.conversation_id else None,
+                )
             return saved_brief, infos
 
     saved, file_infos = await asyncio.to_thread(_persist_db)
     for file_info in file_infos:
         await telemetry.emit({"type": "file", **{k: v for k, v in file_info.items() if k != "path"}, "run_id": report["run_id"]})
     if saved:
-        await telemetry.emit({"type": "recipe_saved", **saved, "flow": runner.recipe.flow()})
+        await telemetry.emit({"type": "recipe_saved", **saved, "overwritten": overwrite_recipe, "flow": runner.recipe.flow()})
         customer_service.schedule_summary_refresh(runner.recipe.customer_id)
     await telemetry.emit({"type": "done", "run_id": report["run_id"], "status": report["status"]})
