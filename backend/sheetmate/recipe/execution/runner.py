@@ -1287,10 +1287,13 @@ class RecipeRunner:
             elif "output_tables" not in params:
                 params["output_tables"] = {}
             params = script_params(params, title=step.name)
+        output_name = step.output
+        if kind != "python" and len(expected_output_tables) == 1:
+            output_name = next(iter(expected_output_tables.values()))
         return candidate.model_copy(update={
             "id": step.id,
             "name": step.name,
-            "output": step.output,
+            "output": output_name,
             "params": params,
         })
 

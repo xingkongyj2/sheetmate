@@ -20,7 +20,7 @@ from sheetmate.engine.formulas import FormulaLibrary
 from sheetmate.engine.tables.workspace import Workspace
 from sheetmate.recipe.learning.differ import diff_tables, diff_view
 from sheetmate.recipe.execution.runner import InputSource, LogicStepExecutor, RecipeRunner, StepRepairer
-from sheetmate.recipe.learning.learner import LearnContext, RecipeLearner, revision_problems
+from sheetmate.recipe.learning.learner import LearnContext, RecipeLearner, learn_policy_problems, revision_problems
 from sheetmate.recipe.definition.schema import Recipe, check_recipe, fill_default_tables
 from sheetmate.recipe.validation.rules import validate_run
 from sheetmate.recipe.validation.comparison import verify_outputs
@@ -264,10 +264,10 @@ class RecipePipeline:
 
     async def _ensure_structure(self, ctx: LearnContext, recipe: Recipe) -> Recipe | None:
         fill_default_tables(recipe, self.library, list(ctx.input_frames))
-        problems = check_recipe(recipe, self.library) + revision_problems(ctx, recipe)
+        problems = check_recipe(recipe, self.library) + revision_problems(ctx, recipe) + learn_policy_problems(ctx, recipe)
         if problems:
             recipe = await self.learner.fix_structure(ctx, recipe, problems)
-            problems = check_recipe(recipe, self.library) + revision_problems(ctx, recipe)
+            problems = check_recipe(recipe, self.library) + revision_problems(ctx, recipe) + learn_policy_problems(ctx, recipe)
         if problems:
             self.result = {"ok": False, "recipe": recipe, "error": "生成的流程结构有问题：" + "；".join(problems)}
             return None

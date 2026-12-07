@@ -1,6 +1,6 @@
 """HTTP 请求数据契约。"""
 from __future__ import annotations
-from typing import Any, Literal
+from typing import Any
 from pydantic import BaseModel
 
 from sheetmate.api.customers.schemas import TrialInput
@@ -34,22 +34,3 @@ class NodeEditBody(BaseModel):
     edits: list[dict[str, Any]]
     base_version: int | None = None
     note: str = ""
-
-
-class LogicRecipeInputBody(BaseModel):
-    alias: str
-    kind: Literal["file", "table"] = "file"
-    file_pattern: str = "*"
-    description: str = ""
-    source_file: str = ""
-    sheet: str | None = None
-
-
-class CreateLogicRecipeBody(BaseModel):
-    """直接为客户新建一条「逻辑描述」类型流程。"""
-
-    name: str
-    instruction: str
-    description: str = ""
-    inputs: list[LogicRecipeInputBody] = []
-    output_file_rules: list[dict[str, Any]] | None = None

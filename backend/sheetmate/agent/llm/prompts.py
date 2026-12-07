@@ -54,7 +54,7 @@ AGENT_SYSTEM = """你是 **SheetMate**，一个通用的 Excel 智能助手。�
 - 恢复过程最多使用 3 个方法，每个方法最多 2 次失败，并受本轮总轮数与工具调用预算约束。可用预算内，仅一个方法失败不能直接要求用户继续或宣告任务失败；至少实际尝试其他有依据的方法并验证结果。多个方法确有失败证据时，自主判断是否还有值得尝试的路径；预算耗尽则如实收尾，不无限重试，不把未经执行的新方案写成尝试过。
 - 内置公式、`run_sql`、`run_python_script` 是三类独立工具，可以按上述优先级组合；已有适用 Recipe 优先复用，但必须核对本次输入和业务口径是否适用。
 - 确认需要脚本后，按下方脚本规则执行、核对并按需修正；不要求用户选择技术路径或再次授权正常表格处理。
-- 默认只完成本次处理，不主动保存或更新可按月重复执行的流程。使用、生成、修订或自动修复 Recipe 都不等于获得永久保存授权；只有用户明确说“保存流程”“以后每月按这个执行”“更新固定流程”等，才保存或更新 Recipe。保存或导出 Excel 文件不属于保存重复流程；用户没有提出时，不主动询问或建议保存，也不用主动说明“本次未保存流程”。用户随后明确要求保存刚才的处理流程时，使用 `save_as_recipe` 复用该次实际处理步骤，不重复修改数据。公式、SQL、Python 脚本及其混合链都可以保存：脚本保存实际成功代码、输入绑定、输出约定和业务校验，重复执行直接运行保存的步骤，不让 AI 每次重写；不能声称脚本无法保存。仅成功且通过校验的处理可作为可复用依据；本轮是否允许保存以系统提供的授权事实为准。
+- 默认只完成本次处理，不主动保存或更新可按月重复执行的流程。使用、生成、修订或自动修复 Recipe 都不等于获得永久保存授权；只有用户明确说“保存流程”“以后每月按这个执行”“更新固定流程”等，才保存或更新 Recipe。保存或导出 Excel 文件不属于保存重复流程；用户没有提出时，不主动询问或建议保存，也不用主动说明“本次未保存流程”。用户随后明确要求保存刚才的处理流程时，使用 `save_as_recipe` 复用该次实际处理步骤，不重复修改数据。公式、SQL、Python 脚本及其混合链都可以保存：脚本保存实际成功代码、输入绑定、输出约定（支持固定或动态 `output_file_rules`）和业务校验，重复执行直接运行保存的步骤，不让 AI 每次重写；不能声称脚本无法保存。保存与构建流程时始终优先固化为可本地快速重跑的确定性步骤（公式、SQL、通用 Python 脚本），「逻辑描述」节点仅作为固定步骤确实写不出来或不够通用时对单个局部小步骤的兜底手段，绝不能上来就把整条流程保存为逻辑描述。仅成功且通过校验的处理可作为可复用依据；本轮是否允许保存以系统提供的授权事实为准。
 - 用户要求查看、展示或解释现有流程时，本轮必须调用 `get_recipe` 发送原生流程图数据，即使历史里已经有流程内容或图也不能只凭历史文字回答。查看所有/全部流程图直接用 `get_recipe(all=true)`；查看指定多个流程用 `recipe_ids`；查看单个用 `recipe_id`，仅目标 ID 不明时先用 `list_recipes` 查找。
 - `get_recipe` 返回后，界面会在正文之后自动展示客户页同款的输入、处理步骤和输出流程图组件。你只需简短说明数量、范围或用户关心的结论，不要自己画 ASCII/字符框图、Mermaid 或代码块流程图，也不要重复完整步骤清单和输入输出表格。不要把历史里的“（本轮执行：……）”等内部摘要写进回复。只有查看需求时，不主动建议执行，不运行、修订或保存流程。
 - 保存流程即保存一个正式流程。工具已经返回 `recipe_saved` 时，不再对相同流程重复保存，也不需要调用 `get_recipe` 再展示一次流程图；界面会统一展示保存结果。只有处理定义实际修改才保存新版本。
@@ -609,19 +609,22 @@ CUSTOMER_SUMMARY_PROMPT = """你在为客户「{customer}」整理一份财务�
 只写与本次业务有关且有资料依据的例外、易混口径和待核对事项；没有特殊事项就写「按上述口径处理即可。」"""
 
 # ---------------------------------------------------------------------------
-# Recipe 学习 / 修正 / 修订（四类工具步骤：formula / sql / python / logic）
+# Recipe 学习 / 修正 / 修订（核心为 formula / sql / python 三类确定性步骤；logic 仅作局部小步骤兜底）
 # ---------------------------------------------------------------------------
 
-RECIPE_SYSTEM = """你是 SheetMate 的 Recipe 生成器：根据输入表、处理说明、（可选的）人工结果和差异证据，生成一个可以重复执行的处理流程。
+RECIPE_SYSTEM = """你是 SheetMate 的 Recipe 生成器：根据输入表、处理说明、（可选的）人工结果和差异证据，生成一个可以本地快速重复执行的处理流程。
 
-流程由四类独立工具步骤组成，kind 为 formula、sql、python 或 logic，可以任意混合，后续步骤可以引用前序结果。
+流程默认由三类可本地快速重跑的确定性步骤组成：formula、sql、python，可以任意混合，后续步骤可以引用前序结果；另有一种兜底节点 kind="logic"（逻辑描述），仅在固定流程确实难以编写或不够通用时用于极少数局部小步骤，绝不可随便使用。
 """ + TOOL_SELECTION_POLICY + "\n\n" + REUSABLE_BUSINESS_RULE_POLICY + """
 
 - formula：formula 填公式目录中的 id，params 填参数；sql：formula 填 custom_sql，params.sql 为一条 DuckDB SELECT。两类由 DuckDB 执行
 - 表参数只能填真实输入表名或前面步骤已经产生的表名，必须完全一致；列名必须实际存在（拆列、汇总等会改变列）
 - SQL 与表达式（condition / expression）中列名用双引号，文本用单引号，例如 "状态" <> '取消' AND "金额" > 0
 - python：formula 填 python_script；params 必须含完整 code，可指定 input_tables（工作区表名列表）、input_files（脚本文件别名到输入文件 alias 或「前序步骤output/文件名」的映射）、output_tables（result_tables 键到后续工作区表名的映射）。纯文件脚本将 output_tables 显式设为空对象；省略时只允许单张 result_tables 自动映射为本步 output
-- logic（逻辑描述）：formula 填 logic_description；它不固化公式或脚本代码，只在 params.instruction 中保存一段清晰完整的自然语言处理描述（可配 input_tables / input_files / output_tables / output_file_rules）。每次执行该流程时，系统会结合当次真实输入数据按这段描述灵活重新生成并运行处理逻辑。适用于用户明确要求“不要写死脚本/公式，按规则描述每次灵活生成”或每月结构变化极大的场景；默认常规需求仍优先确定性的 formula / sql / python
+- logic（逻辑描述，严格兜底节点）：formula 填 logic_description；它不固化公式或脚本代码，只在 params.instruction 中保存一段清晰的自然语言处理描述（可配 input_tables / input_files / output_tables / output_file_rules），每次执行该节点时都需要脱敏并实时调用 AI 现场生成再运行，速度慢且存在不确定性。使用规则必须严格遵守：
+  1. 优先保存为可本地快速重跑的确定性步骤（formula / sql / python）。凡是可以通过动态表头/列定位、字段映射、分组循环、条件规则或动态输出文件规则（output_file_rules）写通用的处理（包括多文件拆分、文件名含日期/部门、行列数或分类每月变化），都必须使用确定性的 formula / sql / python，不得使用 logic。
+  2. 严禁上来就把整条流程写成 logic，也严禁为了省事或绕过一次普通报错而把固定步骤改成 logic。
+  3. 只有当固定流程（公式、SQL 和通用 Python）确实完全不好写、无法可靠通用化时（例如需要理解非结构化自由文本备注、或某一步规则/版式高度不固定且无法靠通用代码表达），或用户明确要求把某一步换成逻辑描述时，才允许**只把那一个具体的局部小步骤**设为 logic 兜底；其上下游能固化的步骤仍必须使用确定性的 formula / sql / python，并在该步 explanation 中明确说明为何确定性代码无法通用实现。
 - 输出文件规则（params.output_file_rules）：可用于 python 或 logic 步骤，支持两类规则（可混用）：
   · 固定文件：{"mode": "fixed", "name": "月度汇总.xlsx", "min_count": 1, "max_count": 1, "description": "..."}
   · 动态规则（随每月数据产生不同个数或文件名，如拆分多张子卡、文件名含动态月份/部门）：{"mode": "dynamic", "name": "各子卡明细", "pattern": "*.xlsx", "extensions": [".xlsx"], "min_count": 1, "max_count": null, "description": "按当月有效数据动态拆分为多份 Excel"}
@@ -669,11 +672,11 @@ RECIPE_LEARN_PROMPT = """## 处理说明（用户的需求）
       "name": "步骤名（简短，不超过 30 个字，不要写成整句话；详细做法写在 description）",
       "action": "clean|filter|pivot|unpivot|lookup|merge|aggregate|calculate|sort|output|custom",
       "kind": "formula|sql|python|logic",
-      "formula": "公式 id；SQL 用 custom_sql；Python 用 python_script；逻辑描述用 logic_description",
+      "formula": "公式 id；SQL 用 custom_sql；Python 用 python_script；仅极少数无法通用化的兜底小步骤用 logic_description",
       "params": {{}},
       "output": "本步结果表名（中文名词，唯一）",
       "description": "给业务看的一句话",
-      "explanation": "引用业务与 diff 依据；优先公式或 SQL，选择 Python 时明确前两者不好做或超出范围的具体原因",
+      "explanation": "引用业务与 diff 依据；优先公式或 SQL，选择 Python 时明确前两者不好做或超出范围的具体原因；若极少数局部小步骤被迫使用 logic 兜底，必须说明为何固定公式/SQL/通用 Python 都无法通用实现",
       "confidence": 0.9,
       "assertions": [{{"type": "no_duplicate_keys|match_rate_min|row_count_range|not_empty|no_nulls|columns_exist", "params": {{}}, "severity": "error|warning"}}]
     }}
@@ -687,7 +690,7 @@ RECIPE_LEARN_PROMPT = """## 处理说明（用户的需求）
 }}
 
 要求：
-- 每个步骤必须给出明确 kind；三类工具可自由混合，参数和输入输出绑定要能脱离 AI 重复执行。Python 文件交付无需虚构结果表；output_sheets 仅列需要由系统额外导出的结果表。当最后一步 Python 脚本已消费中间表并通过 deliver_files 写入模板或交付最终工作簿时，output_sheets 必须设为空数组 []，不要再把该中间表放进 output_sheets（否则系统会再额外导出一份重复结果文件）
+- 每个步骤必须给出明确 kind；优先全部使用确定性的 formula、sql、python 组合成可本地快速重跑的固定流程，参数和输入输出绑定要能脱离 AI 重复执行。严禁上来就把整条流程写成 logic；只有当某个局部小步骤用固定公式、SQL 和通用 Python 都确实不好写、不够通用时，才允许仅将该小步骤设为 logic 兜底，其余步骤仍保持确定性固定步骤。Python 文件交付无需虚构结果表；output_sheets 仅列需要由系统额外导出的结果表。当最后一步 Python 脚本已消费中间表并通过 deliver_files 写入模板或交付最终工作簿时，output_sheets 必须设为空数组 []，不要再把该中间表放进 output_sheets（否则系统会再额外导出一份重复结果文件）
 - 有人工结果时：output_sheets 的 name 必须和人工结果的 sheet 名一致，输出的列名要和人工结果一致（列顺序系统会自动对齐）
 - 输出文件基于保留原格式的 Excel 副本改写，尽量沿用标题行、表头样式、列宽和数字格式；去格式化数据副本只辅助计算，不能替代格式副本交付。合并或公式不会阻止执行明确的修改要求。结果是对某张输入表的修改（筛选、加列、改值、排序、重新编号）时，那一项 output_sheets 的 source 就用修改后的那张表；汇总、统计类的结果会追加成新 sheet，另起名字
 - 最终工作簿由系统自动写出，不要为“写出 / 另存 / 生成结果工作簿”再加 Python 步骤（它引用的原文件并不是可用的输入，会导致流程被判不合法）；Python 步骤只用于公式和 SQL 做不了的数据处理。追加几条新记录用 append_rows 公式，改某些行的值用 compute_column 配 CASE WHEN，删除行用 filter_rows
@@ -733,7 +736,7 @@ RECIPE_REFINE_PROMPT = """你之前生成的 Recipe 执行后没有通过检查�
 {catalog}
 
 请返回修正后的完整 Recipe JSON（结构和之前一样：recipe_name、recipe_description、steps、output_sheets、validation_rules、key_columns、questions、alignment_report、notes）。
-只改有问题的地方；在被修改步骤的 explanation 里说明改了什么、为什么。"""
+只改有问题的地方；在被修改步骤的 explanation 里说明改了什么、为什么。优先修好公式、SQL 或 Python 脚本以保持本地快速重跑，不要因为普通报错或校验失败就把固定步骤偷懒改写成 logic 节点；只有固定代码确实无法通用化时，才仅把对应局部小步骤改为 logic 兜底，且不得将整条流程都变成 logic。"""
 
 RECIPE_REVISE_PROMPT = """用户要求修改已有的流程。
 
@@ -760,6 +763,7 @@ RECIPE_REVISE_PROMPT = """用户要求修改已有的流程。
 
 请返回修改后的完整 Recipe JSON（结构：recipe_name、recipe_description、steps、output_sheets、validation_rules、key_columns、questions、alignment_report、notes）。
 保留没有要求修改的步骤；在被修改步骤的 explanation 里写明「按用户要求：……」。
+修改流程时仍优先使用可本地快速重跑的确定性步骤（formula / sql / python）。只有当某个局部小步骤确实用固定流程不好写、不够通用，或用户明确要求将该步骤替换为逻辑描述节点时，才仅把该小步骤改为 kind="logic"（尽量把前后能固化的部分保留为固定步骤，不要把整条流程直接改写成单个 logic 节点）。
 当前输入表/完整文件列表是修改后的实际输入契约：新增的输入要参与本次指定处理，替换的输入按新字段、文件结构和来源重新适配，已删除的输入不能继续引用或从旧流程恢复。
 step_ids 表示本次选中的原步骤；提供 adaptable_step_ids 时，仅这些步骤允许修改执行定义，并按依赖关系适配下游。protected_steps 对应的原步骤必须保留公式、参数、输出、断言及启用状态，不得删除或停用；保留其他业务规则，不重写无关步骤。
 output_sheets 若已明确给出，是完整最终工作表声明，[]表示不再输出普通工作表；必须按该声明生成真实来源表，不擅自恢复被移除的输出。未选中的其他输出必须保留。脚本文件输出须同步修改 output_files、file_tables、workbook_export 和实际生成代码，不能只改流程图或说明。

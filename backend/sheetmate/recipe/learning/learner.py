@@ -549,6 +549,21 @@ def output_delivery_identities(recipe: Recipe) -> list[tuple[str, str]]:
     return identities
 
 
+def learn_policy_problems(ctx: LearnContext, recipe: Recipe) -> list[str]:
+    """首次生成流程时，禁止把整条流程直接写成「逻辑描述」节点（logic 仅作局部小步骤兜底）。"""
+    if ctx.mode != "learn":
+        return []
+    active_steps = [step for step in recipe.steps if step.enabled]
+    if active_steps and all(step.kind == "logic" for step in active_steps):
+        return [
+            "不能直接将整条流程生成为「逻辑描述」节点：流程必须优先固化为可本地快速重跑的确定性步骤"
+            "（formula / sql / python，可结合动态列定位、分组遍历和 output_file_rules 实现通用化）。"
+            "只有当某个局部小步骤用固定公式、SQL 和通用 Python 都确实难以编写或不够通用时，"
+            "才允许仅将该小步骤设为 logic 兜底，其余步骤必须保持确定性固定步骤。"
+        ]
+    return []
+
+
 def revision_problems(ctx: LearnContext, recipe: Recipe) -> list[str]:
     """Enforce the trusted structural scope throughout revision and refinement."""
     problems = []

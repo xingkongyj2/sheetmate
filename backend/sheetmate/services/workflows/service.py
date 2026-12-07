@@ -25,8 +25,7 @@ from sheetmate.db.models import (
 )
 from sheetmate.engine.formulas import BUILTIN_FORMULAS, Formula, FormulaError, FormulaLibrary
 from sheetmate.engine.scripts.references import bind_script_references, externalize_script_references
-from sheetmate.recipe.definition.compiler import build_logic_recipe
-from sheetmate.recipe.definition.schema import LOGIC_FORMULA_ID, Recipe, RecipeInput, check_recipe, shorten_recipe_name
+from sheetmate.recipe.definition.schema import LOGIC_FORMULA_ID, Recipe, check_recipe, shorten_recipe_name
 from sheetmate.services.identity.auth import require_customer
 from sheetmate.core.errors import Forbidden, NotFound, ServiceError
 
@@ -600,61 +599,6 @@ def update_recipe(db: Session, user: User, recipe_id: str, body: dict[str, Any])
     if problems:
         raise ServiceError("；".join(problems))
     recipe.metadata["version_note"] = body.get("metadata", {}).get("version_note") or "手动编辑"
-    return save_recipe(db, recipe)
-
-
-def create_logic_recipe(
-    db: Session,
-    user: User,
-    customer_id: str,
-    *,
-    name: str,
-    instruction: str,
-    description: str = "",
-    inputs: list[dict[str, Any]] | None = None,
-    output_file_rules: list[dict[str, Any]] | None = None,
-) -> RecipeRecord:
-    """直接为客户新建一条「逻辑描述」类型流程（无需固化公式或脚本，每次运行按描述灵活生成逻辑）。"""
-    require_customer(db, user, customer_id)
-    parsed_inputs: list[RecipeInput] = []
-    seen_aliases: set[str] = set()
-    for index, raw in enumerate(inputs or [], start=1):
-        if not isinstance(raw, dict):
-            continue
-        alias = str(raw.get("alias") or raw.get("name") or f"输入文件_{index}").strip()
-        if not alias:
-            alias = f"输入文件_{index}"
-        base_alias = alias
-        suffix = 1
-        while alias in seen_aliases:
-            suffix += 1
-            alias = f"{base_alias}_{suffix}"
-        seen_aliases.add(alias)
-        kind = "table" if raw.get("kind") == "table" else "file"
-        parsed_inputs.append(RecipeInput(
-            alias=alias,
-            kind=kind,
-            description=str(raw.get("description") or "").strip() or f"待处理的「{alias}」",
-            file_pattern=str(raw.get("file_pattern") or "*").strip() or "*",
-            source_file=str(raw.get("source_file") or "").strip(),
-            sheet=str(raw.get("sheet")).strip() if raw.get("sheet") else None,
-        ))
-    try:
-        recipe = build_logic_recipe(
-            name=name,
-            instruction=instruction,
-            description=description,
-            inputs=parsed_inputs or None,
-            output_file_rules=output_file_rules,
-            customer_id=customer_id,
-            created_by="human",
-        )
-    except ValueError as exc:
-        raise ServiceError(f"流程配置无效：{exc}") from exc
-    problems = check_recipe(recipe, library_for(db, customer_id))
-    if problems:
-        raise ServiceError("；".join(problems))
-    recipe.metadata["version_note"] = "新建逻辑描述流程"
     return save_recipe(db, recipe)
 
 

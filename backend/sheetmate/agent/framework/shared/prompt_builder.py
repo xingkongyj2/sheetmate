@@ -16,7 +16,7 @@ _ROLE_TAGS = {"input": "", "expected": "，⭐期望结果（人工做好的样�
 _SCRIPT_TOOL = "run_python_script"
 
 
-_FOCUS_NAMES = {"sql": "SQL", "python": "脚本", "formula": "公式"}
+_FOCUS_NAMES = {"sql": "SQL", "python": "脚本", "formula": "公式", "logic": "逻辑描述"}
 
 
 def _file_name_rule(edit: dict[str, Any]) -> str:

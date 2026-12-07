@@ -233,3 +233,57 @@ def test_sum_preservation_between_output_sheets():
     report = validate_run(Recipe(name="x", validation_rules=[rule]), {"明细": pd.DataFrame({"金额": [1.0]})}, outputs)
     check = next(c for c in report["checks"] if c["rule_id"] == rule.id)
     assert check["status"] == "pass", check
+
+
+def test_logic_node_fallback_policy_and_hybrid_runner():
+    from sheetmate.agent.tools.registry import _static_tools
+    from sheetmate.recipe.definition.schema import LOGIC_FORMULA_ID, RecipeInput, RecipeStep
+    from sheetmate.recipe.learning.learner import LearnContext, learn_policy_problems
+
+    lib = FormulaLibrary()
+    df = pd.DataFrame({"运单号": ["A1", "A2"], "备注": ["加急件", "普通件"], "金额": [10.0, 20.0]})
+    learn_ctx = LearnContext(requirement="整理账单", library=lib, input_frames={"明细": df}, mode="learn")
+    revise_ctx = LearnContext(requirement="把这一小步换成逻辑描述", library=lib, input_frames={"明细": df}, mode="revise")
+
+    # 1. 上来整条流程都是 logic：首次学习阶段必须拦截；已有流程检查与修订模式保持兼容
+    all_logic = Recipe(
+        name="纯逻辑流程",
+        inputs=[RecipeInput(alias="明细", kind="table")],
+        steps=[RecipeStep(id=1, name="整条逻辑", kind="logic", formula=LOGIC_FORMULA_ID,
+                          params={"instruction": "按备注分类并汇总", "input_tables": ["明细"]}, output="结果")],
+    )
+    assert check_recipe(all_logic, lib) == []
+    assert learn_policy_problems(learn_ctx, all_logic)
+    assert learn_policy_problems(revise_ctx, all_logic) == []
+
+    # 2. 固定步骤为主 + 仅对局部难以通用的小步骤兜底使用 logic：首次学习允许通过
+    hybrid = Recipe(
+        name="固定为主含兜底小步",
+        inputs=[RecipeInput(alias="明细", kind="table")],
+        steps=[
+            RecipeStep(id=1, name="清洗筛选", kind="formula", formula="filter_rows",
+                       params={"table": "明细", "condition": "\"金额\" > 0"}, output="有效明细"),
+            RecipeStep(id=2, name="自由备注归类", kind="logic", formula=LOGIC_FORMULA_ID,
+                       params={"instruction": "按自由文本备注归类", "input_tables": ["有效明细"],
+                               "output_tables": {"分类结果": "分类明细"}}, output="逻辑归类"),
+            RecipeStep(id=3, name="按类汇总", kind="sql", formula="custom_sql",
+                       params={"sql": 'SELECT "类别", SUM("金额") AS "金额" FROM "分类明细" GROUP BY 1'}, output="汇总表"),
+        ],
+    )
+    assert check_recipe(hybrid, lib) == []
+    assert learn_policy_problems(learn_ctx, hybrid) == []
+
+    # 3. 中间兜底 logic 节点动态生成 SQL/公式时，输出表名对齐下游契约 output_tables
+    runner = RecipeRunner(hybrid, lib, Workspace(None))
+    sql_candidate = RecipeStep(
+        id=2, name="自由备注归类", kind="sql", formula="custom_sql",
+        params={"sql": 'SELECT *, \'普通\' AS "类别" FROM "有效明细"'}, output="临时名",
+    )
+    prepared = runner._prepare_logic_candidate(hybrid.step(2), sql_candidate, ["有效明细"], {}, {"分类结果": "分类明细"})
+    assert prepared.output == "分类明细"
+
+    # 4. save_as_recipe 工具不再暴露 mode='logic' / instruction 快捷入口
+    save_tool = next(tool for tool in _static_tools() if tool.name == "save_as_recipe")
+    props = save_tool.parameters["properties"]
+    assert "mode" not in props
+    assert "instruction" not in props

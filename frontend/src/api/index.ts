@@ -324,18 +324,6 @@ export const recipeApi = {
     (await http.get<RecipeVersionChanges>(`/recipes/${id}/versions/${version}/changes`)).data,
   update: async (id: string, recipe: RecipeJSON) => (await http.put<{ recipe: RecipeBrief }>(`/recipes/${id}`, recipe)).data.recipe,
   remove: async (id: string) => http.delete(`/recipes/${id}`),
-  /** 直接新建一条「逻辑描述」流程（每次执行按处理描述灵活生成逻辑） */
-  createLogic: async (
-    customerId: string,
-    body: {
-      name: string
-      instruction: string
-      description?: string
-      inputs?: { alias: string; kind?: 'file' | 'table'; file_pattern?: string; description?: string }[]
-      output_file_rules?: Record<string, unknown>[]
-    },
-  ) =>
-    (await http.post<{ recipe: RecipeBrief; flow: RecipeFlowData }>(`/customers/${customerId}/recipes`, body)).data,
   /** 直接修改流程节点并保存为新版本 */
   editNodes: async (id: string, body: { edits: Record<string, unknown>[]; base_version?: number; note?: string }) =>
     (await http.post<{ saved: boolean; version: number; name: string; changes: string[]; warnings: string[]; flow: RecipeFlowData }>(
