@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SheetMate：释放前后端端口 → 安装依赖 → 构建前端 → 启动后端
+# SheetMate：释放前后端端口 → 安装后端依赖 → 复用或构建前端静态文件 → 启动后端
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
@@ -9,32 +9,40 @@ trap 'echo "启动失败（第 $LINENO 行），请检查上方错误。" >&2' E
 
 echo "=== SheetMate ==="
 
-# 1. 配置与端口。只读取 PORT，不将 .env 当成 shell 脚本执行。
+# 1. 配置与端口。只读取 PORT 和 FRONTEND_DIST，不将 .env 当成 shell 脚本执行。
 if [ ! -f .env ]; then
   cp .env.example .env
   echo "已生成 .env；模型服务请在登录后的「设置」页配置"
 fi
 
-read_env_port() {
-  [ -f "$1" ] || return 1
-  awk '
-    /^[[:space:]]*(export[[:space:]]+)?PORT[[:space:]]*=/ {
+read_env_var() {
+  local key="$1" file="$2"
+  [ -f "$file" ] || return 1
+  awk -v key="$key" '
+    $0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*=" {
       sub(/^[^=]*=[[:space:]]*/, "")
       sub(/\r$/, "")
       if ($0 ~ /^"/) { sub(/^"/, ""); sub(/".*/, "") }
       else if ($0 ~ /^\047/) { sub(/^\047/, ""); sub(/\047.*/, "") }
       else { sub(/(^|[[:space:]]+)#.*/, ""); sub(/[[:space:]]+$/, "") }
-      port = $0; found = 1
+      value = $0; found = 1
     }
-    END { if (found) print port; else exit 1 }
-  ' "$1"
+    END { if (found) print value; else exit 1 }
+  ' "$file"
+}
+
+trim_ws() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
 }
 
 if [ "${PORT+x}" = x ]; then
   PORT="${PORT:-8000}"
-elif configured_port="$(read_env_port "$ROOT/.env")"; then
+elif configured_port="$(read_env_var PORT "$ROOT/.env")"; then
   PORT="${configured_port:-8000}"
-elif configured_port="$(read_env_port "$ROOT/backend/.env")"; then
+elif configured_port="$(read_env_var PORT "$ROOT/backend/.env")"; then
   PORT="${configured_port:-8000}"
 else
   PORT=8000
@@ -87,14 +95,74 @@ if ! "$PYTHON" -m pip --version >/dev/null 2>&1; then
 fi
 "$PYTHON" -m pip install --disable-pip-version-check -r "$ROOT/backend/requirements.txt"
 
-# 3. 同步前端依赖并重新构建，确保配置和依赖修改也生效。
-command -v node >/dev/null 2>&1 || { echo "请先安装 Node.js 20+。" >&2; exit 1; }
-command -v npm >/dev/null 2>&1 || { echo "未找到 npm，请检查 Node.js 安装。" >&2; exit 1; }
-cd "$ROOT/frontend"
-echo "安装前端依赖…"
-npm install --no-audit --no-fund
-echo "构建前端…"
-npm run build
+# 3. 优先使用已编译的前端静态文件；没有时才安装依赖并自行编译前端。
+has_static_frontend() {
+  local dir="$1" first
+  [ -f "$dir/index.html" ] && [ -s "$dir/index.html" ] && [ -d "$dir/assets" ] || return 1
+  for first in "$dir/assets"/*; do
+    if [ -e "$first" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+DEFAULT_FRONTEND_DIST="$ROOT/frontend/dist"
+if [ "${FRONTEND_DIST+x}" = x ]; then
+  configured_frontend_dist="$FRONTEND_DIST"
+elif configured_frontend_dist="$(read_env_var FRONTEND_DIST "$ROOT/.env")"; then
+  :
+elif configured_frontend_dist="$(read_env_var FRONTEND_DIST "$ROOT/backend/.env")"; then
+  :
+else
+  configured_frontend_dist=""
+fi
+configured_frontend_dist="$(trim_ws "$configured_frontend_dist")"
+
+RESOLVED_FRONTEND_DIST=""
+if [ -n "$configured_frontend_dist" ]; then
+  if [[ "$configured_frontend_dist" = /* ]]; then
+    if has_static_frontend "$configured_frontend_dist"; then
+      RESOLVED_FRONTEND_DIST="$configured_frontend_dist"
+    fi
+  else
+    if has_static_frontend "$ROOT/backend/$configured_frontend_dist"; then
+      RESOLVED_FRONTEND_DIST="$ROOT/backend/$configured_frontend_dist"
+    elif has_static_frontend "$ROOT/$configured_frontend_dist"; then
+      RESOLVED_FRONTEND_DIST="$ROOT/$configured_frontend_dist"
+    fi
+  fi
+fi
+
+if [ -n "$RESOLVED_FRONTEND_DIST" ]; then
+  echo "检测到已编译的前端静态文件（$RESOLVED_FRONTEND_DIST），直接使用静态文件启动（跳过前端编译）。"
+  export FRONTEND_DIST="$RESOLVED_FRONTEND_DIST"
+elif has_static_frontend "$DEFAULT_FRONTEND_DIST"; then
+  if [ -n "$configured_frontend_dist" ]; then
+    echo "未在 FRONTEND_DIST（$configured_frontend_dist）找到已编译的前端静态文件，改用 $DEFAULT_FRONTEND_DIST 启动（跳过前端编译）。"
+  else
+    echo "检测到已编译的前端静态文件（$DEFAULT_FRONTEND_DIST），直接使用静态文件启动（跳过前端编译）。"
+  fi
+  export FRONTEND_DIST="$DEFAULT_FRONTEND_DIST"
+else
+  if [ -n "$configured_frontend_dist" ]; then
+    echo "未在 FRONTEND_DIST（$configured_frontend_dist）或 frontend/dist 找到已编译的前端静态文件，开始自行编译前端…"
+  else
+    echo "未找到已编译的前端静态文件（$DEFAULT_FRONTEND_DIST），开始自行编译前端…"
+  fi
+  command -v node >/dev/null 2>&1 || { echo "请先安装 Node.js 20+。" >&2; exit 1; }
+  command -v npm >/dev/null 2>&1 || { echo "未找到 npm，请检查 Node.js 安装。" >&2; exit 1; }
+  cd "$ROOT/frontend"
+  echo "安装前端依赖…"
+  npm install --no-audit --no-fund
+  echo "构建前端…"
+  npm run build
+  if ! has_static_frontend "$DEFAULT_FRONTEND_DIST"; then
+    echo "前端构建完成，但未在 $DEFAULT_FRONTEND_DIST 找到有效的静态文件（index.html 和 assets/）。" >&2
+    exit 1
+  fi
+  export FRONTEND_DIST="$DEFAULT_FRONTEND_DIST"
+fi
 
 # 4. 启动
 cd "$ROOT/backend"
