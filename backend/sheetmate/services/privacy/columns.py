@@ -15,6 +15,7 @@ from typing import Any
 from sqlalchemy import select
 
 from sheetmate.core.errors import ServiceError
+from sheetmate.core.storage import materialize_ref, ref_suffix
 from sheetmate.db.models import FileRecord, PrivacyFile, User
 from sheetmate.db.session import session_scope
 from sheetmate.engine.workbooks.cache import fingerprint
@@ -92,17 +93,19 @@ def _scan_file(path: str, plan: list[tuple[str, dict[Any, str | None]]], guard: 
     结果只取决于文件内容、各列的类型和打开了哪些规则，所以按这三样做缓存键：文件没动、识别结果没变，翻几次面板都不用再读文件。
     读不出来（文件丢了、格式坏了）的不缓存，下次再试。"""
     try:
-        stamp = fingerprint(path)
+        local = materialize_ref(path)
+        stamp = fingerprint(local)
     except OSError:
+        local = None
         stamp = None
     key = (stamp, None if guard is None else guard.active, tuple((name, tuple(kinds.items())) for name, kinds in plan))
-    if stamp is not None:
+    if stamp is not None and local is not None:
         with _scan_gate:                          # 同时有两个请求要同一个文件时，只算一遍
             hit = _scan_cache.get(key)
             if hit is not None:
                 _scan_cache.move_to_end(key)
                 return hit
-            out, readable = _scan_uncached(path, plan, guard)
+            out, readable = _scan_uncached(str(local), plan, guard)
             if readable:
                 _scan_cache[key] = out
                 while len(_scan_cache) > _SCAN_CACHE_MAX:
@@ -261,7 +264,7 @@ def _check_applied(file_id: str) -> None:
 
     with session_scope() as db:
         record, row = db.get(FileRecord, file_id), db.get(PrivacyFile, file_id)
-        if record is None or not inplace.modifiable(record.kind, Path(record.stored_path)):
+        if record is None or not inplace.modifiable(record.kind, record.stored_path):
             return
         applied = (row.applied or "") if row is not None else ""
     if not applied:
@@ -296,8 +299,9 @@ async def viewable_path(user: User, record: FileRecord) -> tuple[Path, str]:
     from sheetmate.core.config.privacy_switch import sync_privacy_settings
     from sheetmate.services.privacy import inplace, masked_files
 
-    path = Path(record.stored_path)
-    if (path.suffix.lower() not in TABLE_SUFFIXES or not (record.profile or {}).get("sheets")
+    stored_ref = record.stored_path
+    path = await asyncio.to_thread(materialize_ref, stored_ref)
+    if (ref_suffix(stored_ref) not in TABLE_SUFFIXES or not (record.profile or {}).get("sheets")
             or not privacy_service.needs_scan(record.kind, record.profile)):
         return path, "original"
     privacy_service.start()
@@ -305,7 +309,7 @@ async def viewable_path(user: User, record: FileRecord) -> tuple[Path, str]:
     manual = bool(await asyncio.to_thread(choices.load, record.id))
     if enabled:
         await masked_copy._ready(user, record.id, None)          # 总开关关着时不自动识别，按已有的结果和手动的选择给
-    if inplace.modifiable(record.kind, path):
+    if inplace.modifiable(record.kind, stored_ref):
         def applied_state() -> str:
             with session_scope() as db:
                 row = db.get(PrivacyFile, record.id)
@@ -313,6 +317,7 @@ async def viewable_path(user: User, record: FileRecord) -> tuple[Path, str]:
 
         if not applied_state() and (enabled or manual):       # 识别过了但原文件还没改成脱敏版（比如旧文件）：现在改
             await privacy_service.apply_masking(record.id)
+            path = await asyncio.to_thread(materialize_ref, stored_ref)
         if inplace.in_place(applied_state()):
             return path, "inplace"
     state = await asyncio.to_thread(_describe, record.id)

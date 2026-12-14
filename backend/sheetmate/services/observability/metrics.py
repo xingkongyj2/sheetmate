@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from sheetmate.services.observability.tool_catalog import tool_catalog
@@ -243,13 +243,22 @@ def _compute_metrics(
 
     # Receipts replayed after a restart retain their original started_at. Their
     # wall-clock interval includes downtime and is not an active-time sample.
-    tool_duration = case((AgentExecution.recovery_attempts == 0,
-        (func.julianday(AgentToolReceipt.finished_at) - func.julianday(AgentToolReceipt.created_at)) * 86400000), else_=None)
+    dialect_name = db.get_bind().dialect.name
+    if dialect_name == "mysql":
+        elapsed_ms = func.timestampdiff(
+            text("MICROSECOND"), AgentToolReceipt.created_at, AgentToolReceipt.finished_at
+        ) / 1000.0
+    elif dialect_name == "postgresql":
+        elapsed_ms = func.extract("epoch", AgentToolReceipt.finished_at - AgentToolReceipt.created_at) * 1000.0
+    else:
+        elapsed_ms = (func.julianday(AgentToolReceipt.finished_at) - func.julianday(AgentToolReceipt.created_at)) * 86400000
+    tool_duration = case((AgentExecution.recovery_attempts == 0, elapsed_ms), else_=None)
+    selected_sub = selected.subquery()
     tool_rows = db.execute(select(AgentToolReceipt.tool_name, AgentToolReceipt.status,
         func.count().label("calls"),
         func.avg(tool_duration).label("duration_ms"), func.count(tool_duration).label("duration_samples"),
     ).join(AgentExecution, AgentExecution.id == AgentToolReceipt.execution_id)
-     .where(AgentToolReceipt.execution_id.in_(selected))
+     .join(selected_sub, selected_sub.c.id == AgentToolReceipt.execution_id)
      .group_by(AgentToolReceipt.tool_name, AgentToolReceipt.status)).mappings().all()
     tools: dict[str, dict[str, Any]] = {}
     for row in tool_rows:

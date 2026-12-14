@@ -16,6 +16,7 @@ from typing import Any
 import pandas as pd
 
 from sheetmate.core.errors import ServiceError
+from sheetmate.core.storage import materialize_ref, ref_exists
 from sheetmate.db.models import FileRecord, PrivacyFile, User
 from sheetmate.db.session import session_scope
 from sheetmate.engine.tables.sql import frame_rows
@@ -32,10 +33,10 @@ _JOIN = "¦"   # 检查时把单元格连起来用的分隔符：不是空白、
 
 def _read(path: str) -> list[SheetData]:
     """翻页时不用每次重新读文件：最近读过的工作簿（原始数据，不是脱敏后的）放在内存里，文件一变就失效。"""
-    if not Path(path).is_file():
+    if not ref_exists(path):
         raise ServiceError("文件已经不存在，无法生成脱敏副本。")
     try:
-        sheets = read_cached(Path(path))
+        sheets = read_cached(materialize_ref(path))
     except Exception as exc:  # 读取库的各种错误都归成一句人话
         raise ServiceError(f"文件无法读取，不能生成脱敏副本（{type(exc).__name__}）。") from exc
     if not sheets:

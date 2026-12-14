@@ -22,6 +22,7 @@ from sheetmate.agent.llm.client import LLMError, get_llm
 from sheetmate.agent.tools.workflows.logic_executor import LLMLogicStepExecutor
 from sheetmate.agent.tools.workflows.repair import LLMStepRepairer
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import materialize_ref
 from sheetmate.core.errors import Forbidden, NotFound, ServiceError
 from sheetmate.db.models import Conversation, FileRecord, RecipeRecord, User
 from sheetmate.db.session import session_scope
@@ -399,9 +400,10 @@ def _file_for_user(db, user: User, file_id: str) -> FileRecord:
 def _file_path(file_id: str, user: User) -> Path | None:
     with session_scope() as db:
         try:
-            return Path(_file_for_user(db, user, file_id).stored_path)
+            stored = _file_for_user(db, user, file_id).stored_path
         except NotFound:
             return None
+    return materialize_ref(stored)
 
 
 def _load_recipe_for_user(db, user: User, recipe_id: str, version: int | None = None) -> Recipe:
@@ -468,7 +470,7 @@ def start_replay(user: User, recipe_id: str, *, file_ids: list[str], inputs: dic
                 sheet = ""
             elif sheet and not any(s.get("sheet") == sheet for s in (record.profile or {}).get("sheets", [])):
                 raise ServiceError(f"文件「{record.filename}」没有工作表「{sheet}」")
-            sources[alias] = InputSource(alias=alias, path=Path(record.stored_path), sheet=sheet or None,
+            sources[alias] = InputSource(alias=alias, path=materialize_ref(record.stored_path), sheet=sheet or None,
                                          file_id=record.id, filename=record.filename)
         library = recipe_service.library_for(db, recipe.customer_id)
         run = run_service.create_run(db, kind="replay", user_id=user.id, customer_id=recipe.customer_id, conversation_id=None,

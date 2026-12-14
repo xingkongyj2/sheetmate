@@ -15,6 +15,7 @@ import hashlib
 import io
 import logging
 import re
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -22,6 +23,15 @@ from typing import Any, Callable
 import pandas as pd
 from sheetmate.core.config.privacy_switch import sync_privacy_settings
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import (
+    get_storage,
+    guess_content_type,
+    is_remote_ref,
+    materialize_ref,
+    ref_exists,
+    ref_filename,
+    ref_suffix,
+)
 from sheetmate.db.models import FileRecord, PrivacyFile
 from sheetmate.db.session import session_scope
 from sheetmate.engine.ooxml.errors import OoxmlUnsupported
@@ -41,9 +51,9 @@ _NUMBER = re.compile(r"-?\d+(\.\d+)?")
 _REGISTER = {"address", "im"}        # 真实值要登记成已知敏感值的类型
 
 
-def modifiable(kind: str, path: Path) -> bool:
+def modifiable(kind: str, path: str | Path) -> bool:
     """这个文件能不能把原文件改成脱敏版：上传的输入文件、期望结果，且是 xlsx / xlsm / csv。"""
-    return kind in KINDS and path.suffix.lower() in SUFFIXES
+    return kind in KINDS and ref_suffix(path) in SUFFIXES
 
 
 def in_place(applied: str | None) -> bool:
@@ -170,7 +180,7 @@ def _sync_file(file_id: str, fingerprint_of: Callable[[dict[str, Any]], str] | N
     privacy.require()                          # 模块不可用就报错，不能悄悄什么都不做
     with session_scope() as db:
         record, row = db.get(FileRecord, file_id), db.get(PrivacyFile, file_id)
-        if record is None or not modifiable(record.kind, Path(record.stored_path)):
+        if record is None or not modifiable(record.kind, record.stored_path):
             return "skip"
         if row is None:
             if not choices.load(file_id):
@@ -179,12 +189,14 @@ def _sync_file(file_id: str, fingerprint_of: Callable[[dict[str, Any]], str] | N
             row = PrivacyFile(file_id=file_id, fingerprint="", status="ready", source="manual", sheets=[], origin={})
             db.add(row)
             db.flush()
-        path = Path(record.stored_path)
+        stored_ref = record.stored_path
+        filename = record.filename
         applied, origin = row.applied or "", {sheet: dict(columns) for sheet, columns in (row.origin or {}).items()}
         raw = list(row.sheets or [])
         profile = dict(record.profile or {})
-    if not path.is_file():
+    if not ref_exists(stored_ref):
         return "skip"
+    path = materialize_ref(stored_ref)
     report = choices.effective(file_id, raw, for_masking=True)
     signature = _signature(enabled, report)
     if applied.removeprefix("copy:") == signature:
@@ -195,39 +207,72 @@ def _sync_file(file_id: str, fingerprint_of: Callable[[dict[str, Any]], str] | N
     desired = _desired(sheets, report, enabled, origin)
     changed = any(masked_files._changed(sheet.df[column], frame[column]) for sheet, frame in desired for column in sheet.df.columns)
     state = "masked"
+    remote = is_remote_ref(stored_ref)
+    new_size: int | None = None
+    new_profile = profile
     if changed:
-        staging = path.with_name(f".{path.name}.part")
+        if remote:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="sheetmate_inplace_"))
+            staging = tmp_dir / (ref_filename(stored_ref) or path.name)
+        else:
+            tmp_dir = None
+            staging = path.with_name(f".{path.name}.part")
         try:
             if path.suffix.lower() == ".csv":
                 _write_csv(path, staging, desired)
             else:
                 masked_files._mask_package(path, staging, desired, text_nodes=False)
-            replace_file(staging, path)
+            if remote:
+                from sheetmate.services.files import service as file_service
+
+                storage = get_storage()
+                obj_key = storage.key_from_ref(stored_ref)
+                assert obj_key is not None
+                fresh = file_service.profile_file(staging)
+                new_size = staging.stat().st_size
+                storage.put_file(obj_key, staging, content_type=guess_content_type(filename))
+                meta = storage.stat(stored_ref)
+                if meta is not None:
+                    ver = dict(fresh.get(FILE_VERSION_KEY) or {})
+                    ver.update({"size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag})
+                    fresh[FILE_VERSION_KEY] = ver
+                    fresh["oss_mtime_ns"] = meta.mtime_ns
+                kept = {key: value for key, value in profile.items() if key not in {"sheets", "file_only", FILE_MEMORY_KEY, FILE_VERSION_KEY}}
+                new_profile = {**kept, **fresh}
+            else:
+                replace_file(staging, path)
         except OoxmlUnsupported as exc:
             logger.warning("文件「%s」无法在原文件上改成脱敏版（%s），原文件保持不变，AI 和查看使用脱敏副本", path.name, exc)
-            privacy.log.emit("warn", "识别", f"{record.filename}：无法直接修改原文件，改用脱敏副本（{exc}）",
+            privacy.log.emit("warn", "识别", f"{filename}：无法直接修改原文件，改用脱敏副本（{exc}）",
                              file_id=file_id)
             state = "copy"
         except PermissionError:
             # Windows：原文件一直被别的程序占着（比如正在被读取、被杀毒软件扫描），等了也替换不了。
             # 不算失败：原文件保持不变，AI 和查看改用脱敏副本，保护照样有效
             logger.warning("文件「%s」被占用，无法直接修改原文件，AI 和查看使用脱敏副本", path.name, exc_info=True)
-            privacy.log.emit("warn", "识别", f"{record.filename}：文件正被占用，暂时无法直接修改原文件，改用脱敏副本",
+            privacy.log.emit("warn", "识别", f"{filename}：文件正被占用，暂时无法直接修改原文件，改用脱敏副本",
                              file_id=file_id)
             state = "copy"
         finally:
             staging.unlink(missing_ok=True)
+            if tmp_dir is not None:
+                try:
+                    tmp_dir.rmdir()
+                except OSError:
+                    pass
     from sheetmate.services.files import service as file_service
 
-    new_profile = profile
-    if changed and state != "copy":
+    if changed and state != "copy" and not remote:
         fresh = file_service.profile_file(path)
         kept = {key: value for key, value in profile.items() if key not in {"sheets", "file_only", FILE_MEMORY_KEY, FILE_VERSION_KEY}}
         new_profile = {**kept, **fresh}
+        new_size = path.stat().st_size
     with session_scope() as db:
         record, row = db.get(FileRecord, file_id), db.get(PrivacyFile, file_id)
         if state != "copy" and changed:
-            record.profile, record.size = new_profile, path.stat().st_size
+            record.profile = new_profile
+            if new_size is not None:
+                record.size = new_size
         row.origin = origin
         if state == "copy":
             row.applied = f"copy:{signature}"[:64]
@@ -236,5 +281,5 @@ def _sync_file(file_id: str, fingerprint_of: Callable[[dict[str, Any]], str] | N
             if fingerprint_of is not None and row.source != "manual":
                 row.fingerprint = fingerprint_of(new_profile)       # 内容变成令牌后指纹跟着换，不会被当成「文件变了」重新识别
     if changed and state != "copy":
-        privacy.log.emit("info", "识别", f"{record.filename}：原文件已按脱敏结果更新", file_id=file_id)
+        privacy.log.emit("info", "识别", f"{filename}：原文件已按脱敏结果更新", file_id=file_id)
     return state

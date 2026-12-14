@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from sheetmate.agent.framework.react.reflection import classify_failure, failure_advice
 from sheetmate.agent.tools.results import result_reference
+from sheetmate.core.storage import ref_exists
 from sheetmate.db.models import (
     AgentExecution,
     AgentToolOutput,
@@ -113,7 +114,7 @@ def _sources_available(db: Session, conv: Conversation, sources: list[dict[str, 
         if not source.get("file_id"):
             continue
         record = db.get(FileRecord, source["file_id"])
-        if (record is None or not Path(record.stored_path).is_file()
+        if (record is None or not ref_exists(record.stored_path)
                 or not can_access_in_conversation(db, record, conversation_id=conv.id, customer_id=conv.customer_id)):
             return False
     return bool(sources)

@@ -12,7 +12,6 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
-    Text,
     UniqueConstraint,
     event,
     text,
@@ -20,7 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sheetmate.db.session import Base
-from sheetmate.db.models.common import now
+from sheetmate.db.models.common import LongText, now
 
 
 class MemoryIdSequence(Base):
@@ -34,6 +33,18 @@ class MemoryIdSequence(Base):
 
 def advance_memory_id(connection, *, requested: int | None = None) -> int | None:
     """Atomically allocate an ID or preserve an explicitly inserted high ID."""
+    if connection.dialect.name == "mysql":
+        if requested is None:
+            connection.execute(text(
+                "INSERT INTO memory_id_sequence (name, last_id) VALUES ('memories', LAST_INSERT_ID(1)) "
+                "ON DUPLICATE KEY UPDATE last_id = LAST_INSERT_ID(last_id + 1)"
+            ))
+            return int(connection.execute(text("SELECT LAST_INSERT_ID()")).scalar_one())
+        connection.execute(text(
+            "INSERT INTO memory_id_sequence (name, last_id) VALUES ('memories', :requested) "
+            "ON DUPLICATE KEY UPDATE last_id = GREATEST(last_id, :requested)"
+        ), {"requested": requested})
+        return None
     if requested is None:
         return int(connection.execute(text(
             "INSERT INTO memory_id_sequence (name, last_id) VALUES ('memories', 1) "
@@ -69,12 +80,12 @@ class Memory(Base):
     # preferences 偏好 / domain_knowledge 业务规则 / user_context 背景 / history_insights 经验
     category: Mapped[str] = mapped_column(String(32))
     key: Mapped[str] = mapped_column(String(128))
-    value: Mapped[str] = mapped_column(Text)
+    value: Mapped[str] = mapped_column(LongText)
     source: Mapped[str] = mapped_column(String(16), default="ai")  # ai / human
     # 来源消息用于幂等和后台抽取乱序保护；旧记录为空时仍按原有行为兼容。
     source_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     source_turn_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    evidence_span: Mapped[str] = mapped_column(Text, default="")
+    evidence_span: Mapped[str] = mapped_column(LongText, default="")
     # 自动修复经验的执行依据独立存放，原始错误、样例和代码不进入可复用规则。
     execution_evidence: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=dict, nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1)

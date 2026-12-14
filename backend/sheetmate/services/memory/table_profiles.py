@@ -9,6 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Iterable
 
+from sheetmate.core.storage import is_remote_ref, materialize_ref, ref_exists, ref_stat
 from sheetmate.db.session import session_scope
 from sheetmate.db.models import FileRecord
 from sheetmate.engine.tables.memory import (
@@ -70,6 +71,28 @@ def file_version(path: Path, previous: dict[str, Any] | None = None) -> dict[str
     return {**signature, "sha256": content_digest(path)}
 
 
+def stored_file_version(ref: str | Path, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    """统一版本校验（同时支持本地路径与 oss:// 对象）：优先比对远端 ETag/大小，避免无变动文件重复下载。"""
+    if not is_remote_ref(ref):
+        return file_version(Path(ref), previous)
+    meta = ref_stat(ref)
+    if meta is None:
+        raise FileNotFoundError(f"对象不存在：{ref}")
+    if isinstance(previous, dict) and previous.get("sha256"):
+        if meta.etag and previous.get("etag") == meta.etag and previous.get("size") == meta.size:
+            return {**previous, "size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag}
+        if not meta.etag and previous.get("size") == meta.size and previous.get("mtime_ns") == meta.mtime_ns:
+            return {**previous, "size": meta.size, "mtime_ns": meta.mtime_ns}
+    local = materialize_ref(ref)
+    return {"size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag, "sha256": content_digest(local)}
+
+
+def stored_content_digest(ref: str | Path, *, previous: dict[str, Any] | None = None) -> str:
+    if not is_remote_ref(ref):
+        return cached_content_digest(Path(ref), previous=previous)
+    return str(stored_file_version(ref, previous)["sha256"])
+
+
 def file_memories_text(records: Iterable[FileRecord], loaded_file_ids: set[str] | None = None) -> str:
     """展示已授权但未加载文件的有效记忆，不读取工作簿、不创建工作区表。"""
     loaded = loaded_file_ids or set()
@@ -83,14 +106,13 @@ def file_memories_text(records: Iterable[FileRecord], loaded_file_ids: set[str] 
             continue
         heading = f"文件 file_id={record.id}「{record.filename}」（尚未加载到工作区）"
         previous = profile.get(FILE_VERSION_KEY) or {}
-        source = Path(record.stored_path)
-        if not source.is_file():
+        if not ref_exists(record.stored_path):
             blocks.append(heading + "：原件不可用，无法验证已有探测；不要引用旧结构或统计。")
             continue
         if not previous.get("sha256"):
             blocks.append(heading + "：历史探测缺少文件版本，需先调用 load_file 重新验证后使用。")
             continue
-        current = file_version(source, previous)
+        current = stored_file_version(record.stored_path, previous)
         if current["sha256"] != previous["sha256"]:
             blocks.append(heading + "：原件已更新，旧探测失效；需先调用 load_file 读取当前版本。")
             continue
@@ -141,12 +163,11 @@ def restore_workspace_memories(ws: Workspace, records: Iterable[FileRecord]) -> 
         record = available.get(info.file_id)
         if record is None:
             continue
-        source = Path(record.stored_path)
-        if not source.is_file():
+        if not ref_exists(record.stored_path):
             ws.drop(info.name)
             continue
         profile = dict(record.profile or {})
-        version = file_version(source, profile.get(FILE_VERSION_KEY))
+        version = stored_file_version(record.stored_path, profile.get(FILE_VERSION_KEY))
         if not info.file_version or info.file_version != version["sha256"]:
             load_into_workspace(ws, record)
             reloaded.add(record.id)
@@ -192,10 +213,10 @@ def persist_workspace_memories(ws: Workspace) -> None:
     with session_scope() as db:
         for file_id, tables in grouped.items():
             record = db.get(FileRecord, file_id)
-            if record is None or not Path(record.stored_path).is_file():
+            if record is None or not ref_exists(record.stored_path):
                 continue
             profile = dict(record.profile or {})
-            version = file_version(Path(record.stored_path), profile.get(FILE_VERSION_KEY))
+            version = stored_file_version(record.stored_path, profile.get(FILE_VERSION_KEY))
             saved = profile.get(FILE_MEMORY_KEY) or {}
             memories = deepcopy(saved.get("sheets") or {}) if saved.get("sha256") == version["sha256"] else {}
             changed = False

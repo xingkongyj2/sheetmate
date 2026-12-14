@@ -15,6 +15,7 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import is_remote_ref, is_using_remote_storage
 from sheetmate.db.models import (
     AgentExecution,
     Conversation,
@@ -476,7 +477,11 @@ def bind_to_customer(db: Session, conv: Conversation, user: User, *, customer_id
 def _defer_owner_storage_cleanup(db: Session, roots: list[Path]) -> None:
     """After commit, remove unregistered leftovers while preserving referenced files."""
     db.flush()
-    preserved = {Path(path).resolve() for path in db.scalars(select(FileRecord.stored_path)) if path}
+    preserved = {
+        Path(path).resolve()
+        for path in db.scalars(select(FileRecord.stored_path))
+        if path and not is_remote_ref(path)
+    }
 
     def cleanup() -> None:
         for root in roots:
@@ -558,7 +563,9 @@ def delete_conversation(db: Session, conv: Conversation) -> None:
     # 日志和脚本文件没有数据库外键，跟随对应会话清理。
     file_service.defer_after_commit(db, lambda: delete_conversation_log(conversation_id))
     queue_unreferenced_scope_scripts(db, conversation_ids={conversation_id})
-    roots = [settings.outputs_dir / f"conv_{conversation_id}", settings.uploads_dir / f"conv_{conversation_id}"]
+    roots: list[Path] = []
+    if not is_using_remote_storage():
+        roots.extend([settings.outputs_dir / f"conv_{conversation_id}", settings.uploads_dir / f"conv_{conversation_id}"])
     roots.extend(settings.workspaces_dir / "executions" / execution_id for execution_id in execution_ids)
     _defer_owner_storage_cleanup(db, roots)
 

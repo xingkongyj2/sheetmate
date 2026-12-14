@@ -24,6 +24,7 @@ from xml.sax.saxutils import escape
 import pandas as pd
 
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import materialize_ref, ref_exists
 from sheetmate.engine.tables.workspace import Workspace
 from sheetmate.privacy import TOKEN_RE, Stats, privacy
 from sheetmate.privacy.vault import PREFIXES, TOKEN_BODY
@@ -96,8 +97,9 @@ def _resync_uploaded(ws: Workspace) -> int:
         if info.file_id not in books:
             with session_scope() as db:
                 record = db.get(FileRecord, info.file_id)
-                path = Path(record.stored_path) if record is not None else None
+                stored_ref = record.stored_path if record is not None else None
             try:
+                path = materialize_ref(stored_ref) if stored_ref and ref_exists(stored_ref) else None
                 books[info.file_id] = (path, {sheet.name: sheet for sheet in read_cached(path)} if path and path.is_file() else {})
             except Exception:
                 logger.exception("按新的脱敏选择重新生成「%s」时读不了原文件", info.name)

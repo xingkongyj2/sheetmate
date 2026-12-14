@@ -20,6 +20,7 @@ from sheetmate.services.files import service as file_service
 from sheetmate.services.memory import long_term as memory_service
 from sheetmate.services.workflows import service as recipe_service
 from sheetmate.core.errors import Forbidden, ServiceError
+from sheetmate.core.storage import materialize_ref
 
 MAX_REFERENCE_FILES = 5
 MAX_DESCRIPTION = 12_000
@@ -50,10 +51,10 @@ def _short(value: Any, limit: int = 160) -> Any:
     return value[:limit] + "…" if isinstance(value, str) and len(value) > limit else value
 
 
-def _file_context(filename: str, stored_path: str, sheet_names: list[str] | None = None) -> dict[str, Any]:
+def _file_context(filename: str, stored_path: str | Path, sheet_names: list[str] | None = None) -> dict[str, Any]:
     """sheet_names 给了就只取这些工作表（按给的顺序）；没给取前 6 张。"""
     try:
-        sheets = read_workbook(Path(stored_path))
+        sheets = read_workbook(materialize_ref(stored_path))
     except (ReadError, OSError) as exc:
         raise ServiceError(f"参考文件「{filename}」无法读取，请重新上传后再试。") from exc
     total = len(sheets)
@@ -153,7 +154,7 @@ async def generate_formula(db: Session, customer: Customer | None, llm: Any, *, 
     def _protected_file_context(file_id: str, filename: str, stored_path: str, sheet_names: list[str] | None) -> dict[str, Any]:
         from sheetmate.services.privacy.masked_files import masked_path
 
-        resolved = masked_path(file_id, Path(stored_path))
+        resolved = masked_path(file_id, materialize_ref(stored_path))
         return _file_context(filename, resolved, sheet_names)
 
     files = list(await asyncio.gather(*(asyncio.to_thread(

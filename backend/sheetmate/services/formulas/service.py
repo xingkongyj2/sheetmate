@@ -28,6 +28,7 @@ from sheetmate.services.files import service as file_service
 from sheetmate.services.memory import long_term as memory_service
 from sheetmate.services.workflows import service as recipe_service
 from sheetmate.core.errors import Conflict, Forbidden, NotFound, ServiceError
+from sheetmate.core.storage import materialize_ref
 
 TRIAL_OUTPUT = "试运行结果"
 TRIAL_TIMEOUT = 20.0  # 秒：试运行的 SQL 超过这个时间就中止
@@ -210,7 +211,7 @@ def _load_inputs(db: Session, ws: Workspace, customer_id: str | None, inputs: li
                        else user is not None and file_service.can_access_file(db, user, record))
             if not allowed:
                 raise Forbidden("这个文件不属于当前客户，不能用来试运行" if customer_id else "这个文件不能用来试运行")
-            sheets = read_workbook(Path(record.stored_path))
+            sheets = read_workbook(materialize_ref(record.stored_path))
             wanted = item.get("sheet")
             sheet = next((s for s in sheets if s.name == wanted), None) if wanted else sheets[0]
             if sheet is None:

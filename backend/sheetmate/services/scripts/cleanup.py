@@ -12,8 +12,8 @@ from typing import Any
 
 from sqlalchemy import select
 
-from sheetmate.core.config.settings import settings
 from sheetmate.db.models import Message, RecipeRecord, Run
+from sheetmate.engine.scripts.store import iter_script_records
 
 _SCRIPT_ID = re.compile(r"scr_[0-9a-f]{32}\Z")  # 校验一个完整的脚本 ID（fullmatch 用）
 # 在一大段 JSON 文本里找脚本 ID 用这个：不能带 \Z 结尾锚点，否则永远一个也找不到，
@@ -41,22 +41,14 @@ def queue_unreferenced_scope_scripts(db: Any, *, customer_ids: set[str] | None =
         for script_id in _SCRIPT_ID_IN_TEXT.findall(json.dumps(recipe.body or {}, ensure_ascii=False)):
             used.add(script_id)
 
-    folder = settings.data_dir / "scripts"
-    if not folder.is_dir():
-        return
-    for metadata_path in folder.glob("scr_*.json"):
+    for script_id, metadata, refs in iter_script_records():
         try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            script_id = metadata.get("script_id")
             origin = metadata.get("origin") or {}
             scoped = (origin.get("customer_id") in customer_ids or
                       origin.get("conversation_id") in conversation_ids)
             if (not isinstance(script_id, str) or not _SCRIPT_ID.fullmatch(script_id) or
                     not scoped or origin.get("global_access") or script_id in used):
                 continue
-            db.info.setdefault("deleted_aux_paths", set()).update({
-                str(metadata_path), str(folder / f"{script_id}.py")
-            })
+            db.info.setdefault("deleted_aux_paths", set()).update(refs)
         except (OSError, ValueError, TypeError):
             continue
-

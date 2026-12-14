@@ -30,6 +30,7 @@ from sheetmate.api.tool_results import router as tool_results
 from sheetmate.api.settings import router as settings_api
 from sheetmate.core.config.settings import get_llm_settings, settings
 from sheetmate.core.errors import ServiceError
+from sheetmate.core.storage import get_storage
 from sheetmate.services.bootstrap.seed import bootstrap
 
 
@@ -103,7 +104,17 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict:
-        return {"ok": True, "version": __version__, "llm_configured": get_llm_settings().configured}
+        from sheetmate.db.session import engine
+
+        storage = get_storage()
+        return {
+            "ok": True,
+            "version": __version__,
+            "llm_configured": get_llm_settings().configured,
+            "db_dialect": engine.dialect.name,
+            "storage_backend": storage.name,
+            "storage_remote": storage.is_remote,
+        }
 
     for module in (auth, admin_api, settings_api, customers, conversations, files, recipes, runs, scripts, observability, tool_results):
         app.include_router(module.router)

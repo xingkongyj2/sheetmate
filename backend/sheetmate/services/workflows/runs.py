@@ -19,6 +19,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, object_session
 
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import is_using_remote_storage, staging_root
 from sheetmate.db.models import (
     FileConversation,
     FileCustomer,
@@ -58,7 +59,8 @@ def create_run(db: Session, *, kind: str, user_id: int | None, customer_id: str 
 def output_path_for(run_id: str, filename: str, *, customer_id: str | None = None,
                     conversation_id: str | None = None) -> Path:
     owner = customer_id or (f"conv_{conversation_id}" if conversation_id else "shared")
-    folder = settings.outputs_dir / owner
+    base = staging_root() if is_using_remote_storage() else settings.outputs_dir
+    folder = base / owner
     folder.mkdir(parents=True, exist_ok=True)
     return folder / f"{run_id}_{filename}"
 

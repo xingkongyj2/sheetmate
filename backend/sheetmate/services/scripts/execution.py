@@ -25,6 +25,7 @@ from sheetmate.services.workflows import service as recipe_service
 from sheetmate.services.files import service as file_service
 from sheetmate.services.workflows import runs as run_service
 from sheetmate.core.errors import ServiceError
+from sheetmate.core.storage import materialize_ref
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +59,7 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
         tables[name] = host.ws.df(name)
         if info.file_id:
             input_file_ids.append(info.file_id)
-    pending_inputs: list[tuple[str, str, Path]] = []
+    pending_inputs: list[tuple[str, str, str]] = []
     with session_scope() as db:
         for alias, file_id in input_files.items():
             if not alias.strip() or len(alias) > 100:
@@ -67,7 +68,7 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
             if not _scoped(db, host, record):
                 raise ServiceError("这个文件不属于当前客户或会话")
             file_service.retain_for_conversation(db, record, host.conversation_id)
-            pending_inputs.append((alias, record.id, Path(record.stored_path)))
+            pending_inputs.append((alias, record.id, record.stored_path))
             input_file_ids.append(file_id)
         source_params: dict[str, Any] = {"code": code, "description": description,
                                        "input_tables": input_tables, "input_files": input_files}
@@ -89,7 +90,7 @@ def execute_for_conversation(host, *, code: str, description: str, input_tables:
         from sheetmate.services.privacy.masked_files import masked_path
 
         for alias, record_id, stored_path in pending_inputs:
-            source_files[alias] = masked_path(record_id, stored_path)   # 脱敏副本在事务外生成，避免长时间占用数据库写锁
+            source_files[alias] = masked_path(record_id, materialize_ref(stored_path))   # 脱敏副本在事务外生成，避免长时间占用数据库写锁
     report: dict[str, Any] = {"run_id": run_id, **script, "ok": False, "status": "failed", "error": "", "files": [],
                               "table_names": [], "tables": [], "internal_tables": [], "warnings": [], "checks": [], "result": {}, "stdout": "", "stderr": ""}
     committed_paths: list[Path] = []

@@ -11,6 +11,7 @@ from typing import Any, BinaryIO
 
 from sheetmate.core.config.settings import settings
 from sheetmate.core.errors import ServiceError
+from sheetmate.core.storage import materialize_ref
 from sheetmate.db.models import FileRecord
 from sheetmate.engine.workbooks.images import image_profile
 from sheetmate.engine.workbooks.reader import ReadError, read_workbook
@@ -53,7 +54,7 @@ def preview_upload(stream: BinaryIO, *, filename: str | None, sheet: str | None 
 def preview_file(record: FileRecord, *, sheet: str | None = None, offset: int = 0,
                  limit: int = 50, raw: bool = False, path: Path | None = None) -> dict[str, Any]:
     """path：要预览的文件内容的位置，不传就是文件本身（有脱敏的列时传令牌版副本）。"""
-    source = path or Path(record.stored_path)
+    source = path or materialize_ref(record.stored_path)
     if raw:
         return {"file_id": record.id, **preview_data(source, filename=record.filename,
                                                     sheet=sheet, offset=offset, limit=limit)}
@@ -63,6 +64,6 @@ def preview_file(record: FileRecord, *, sheet: str | None = None, offset: int = 
 def image_media_type(record: FileRecord) -> str:
     """从文件内容检查图片类型，拒绝无法读取的图片。"""
     try:
-        return image_profile(Path(record.stored_path))["media_type"]
+        return image_profile(materialize_ref(record.stored_path))["media_type"]
     except ReadError as exc:
         raise ServiceError(str(exc)) from exc

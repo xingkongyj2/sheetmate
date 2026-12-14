@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from sheetmate.agent.llm import aux_json
 from sheetmate.core.observability.conversation_log import bind_trace
+from sheetmate.core.storage import materialize_ref
 from sheetmate.engine.workbooks.cache import read_cached
 from sheetmate.privacy import PrivacyBlocked, privacy
 from sheetmate.privacy.rules import is_id_like_header, is_label
@@ -136,7 +137,7 @@ def candidates(profile: dict[str, Any], flagged: dict[str, dict[str, str]]) -> d
 def distinct_values(path: str, wanted: dict[str, list[str]]) -> dict[tuple[str, str], list[str]]:
     """读文件，取每个要检查的列里所有不同的值（去掉太短的）。放在线程里调用：大文件读一遍要几秒。"""
     result: dict[tuple[str, str], list[str]] = {}
-    for sheet in read_cached(Path(path)):
+    for sheet in read_cached(materialize_ref(path)):
         for name in wanted.get(sheet.name, []):
             positions = [index for index, column in enumerate(sheet.df.columns) if str(column) == name]
             if not positions:

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from sheetmate.agent.memory.short_term.summarization import customer_summary, fallback_customer_summary
 from sheetmate.db.session import session_scope
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import is_using_remote_storage
 from sheetmate.db.models import (
     Conversation,
     Customer,
@@ -134,9 +135,10 @@ def delete_customer(db: Session, customer: Customer) -> None:
 
     from sheetmate.services.scripts.cleanup import queue_unreferenced_scope_scripts
     queue_unreferenced_scope_scripts(db, customer_ids={customer.id}, conversation_ids=conversation_ids)
-    roots = [settings.outputs_dir / customer.id, settings.uploads_dir / customer.id]
-    # 会话目录由 delete_conversation 处理；客户目录在最后一个引用释放后再收缩。
-    conversation_service._defer_owner_storage_cleanup(db, roots)
+    if not is_using_remote_storage():
+        roots = [settings.outputs_dir / customer.id, settings.uploads_dir / customer.id]
+        # 会话目录由 delete_conversation 处理；客户目录在最后一个引用释放后再收缩。
+        conversation_service._defer_owner_storage_cleanup(db, roots)
 
 
 def _is_delivered_output(record: FileRecord) -> bool:

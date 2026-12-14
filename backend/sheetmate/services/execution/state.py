@@ -17,11 +17,11 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select, update
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from sheetmate.core.security.payload import _FORBIDDEN_KEYS, _FORBIDDEN_SUFFIXES
 from sheetmate.db.models import AgentExecution, AgentToolOutput, AgentToolReceipt, Conversation, Message, User, now
+from sheetmate.db.session import insert_ignore
 from sheetmate.core.errors import Conflict, Forbidden, NotFound, ServiceError
 
 
@@ -447,9 +447,7 @@ def create_execution(
     )
     # Do not use SAVEPOINT here: SQLite's legacy deferred-BEGIN behavior can
     # commit an outermost savepoint before the caller commits its transaction.
-    db.execute(insert(AgentExecution).values(**values).on_conflict_do_nothing(
-        index_elements=["request_message_id"],
-    ))
+    insert_ignore(db, AgentExecution, values, index_elements=["request_message_id"])
     execution = existing_request()
     assert execution is not None
     return execution
@@ -594,9 +592,7 @@ def start_tool(
         execution_id=execution_id, call_id=call_id, tool_name=tool_name,
         arguments_digest=args_digest, input_digest=inputs_digest, side_effect=side_effect,
     )
-    inserted = db.execute(insert(AgentToolReceipt).values(**values).on_conflict_do_nothing(
-        index_elements=["execution_id", "call_id"],
-    ))
+    inserted = insert_ignore(db, AgentToolReceipt, values, index_elements=["execution_id", "call_id"])
     # A newly inserted start is owned by this caller. A conflicting prior start
     # must pass the uncertainty gate instead of executing a second side effect.
     if inserted.rowcount == 1:

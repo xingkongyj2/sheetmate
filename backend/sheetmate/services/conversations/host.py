@@ -31,6 +31,7 @@ from sheetmate.services.workflows import service as recipe_service
 from sheetmate.services.workflows import runs as run_service
 from sheetmate.services.execution.workspace import AnalysisWorkspace
 from sheetmate.core.errors import Conflict, Forbidden, NotFound, ServiceError
+from sheetmate.core.storage import materialize_ref, ref_exists
 
 logger = logging.getLogger(__name__)
 
@@ -207,10 +208,11 @@ class ConversationHost:
                 ):
                     return None
                 file_service.retain_for_conversation(db, record, self.conversation_id)
-                source = Path(record.stored_path)
+                stored_ref = record.stored_path
                 file_id = record.id
             except NotFound:
                 return None
+        source = materialize_ref(stored_ref)
         # AI 能间接碰到原文件的地方（脚本、流程在原文件上改写保留格式）拿到的是令牌版副本；结果文件登记时令牌会换回真实值
         from sheetmate.services.privacy.masked_files import masked_path
 
@@ -219,7 +221,7 @@ class ConversationHost:
     def refresh_stale_files(self) -> list[str]:
         """工作区里的表和文件现在的内容对不上（文件被改了：客户文件页里替换、脱敏设置改了原文件……）：
         以文件现在的内容为准，从文件重新载入这些表。返回重新载入的文件。"""
-        from sheetmate.services.memory.table_profiles import FILE_VERSION_KEY, cached_content_digest
+        from sheetmate.services.memory.table_profiles import FILE_VERSION_KEY, stored_content_digest
 
         candidates: dict[str, tuple[str, str]] = {}
         for info in self.ws.list_tables():
@@ -227,18 +229,18 @@ class ConversationHost:
                 candidates[info.file_id] = (info.name, info.file_version)
         if not candidates:
             return []
-        records: dict[str, tuple[Path, dict[str, Any] | None]] = {}
+        records: dict[str, tuple[str, dict[str, Any] | None]] = {}
         with session_scope() as db:
             for record in db.scalars(select(FileRecord).where(FileRecord.id.in_(list(candidates)))).all():
                 previous = (record.profile or {}).get(FILE_VERSION_KEY)
-                records[record.id] = (Path(record.stored_path), previous if isinstance(previous, dict) else None)
+                records[record.id] = (record.stored_path, previous if isinstance(previous, dict) else None)
         stale: dict[str, str] = {}
         for file_id, (name, expected_version) in candidates.items():
             entry = records.get(file_id)
             if entry is None:
                 continue
-            path, previous = entry
-            if path.is_file() and cached_content_digest(path, previous=previous) != expected_version:
+            stored_ref, previous = entry
+            if ref_exists(stored_ref) and stored_content_digest(stored_ref, previous=previous) != expected_version:
                 stale[file_id] = name
         refreshed = []
         for file_id, name in stale.items():
@@ -259,7 +261,7 @@ class ConversationHost:
             file_service.retain_for_conversation(db, record, self.conversation_id)
             if self.customer_id and self.recipe_id:
                 file_service.retain_for_recipe(db, record, self.customer_id, self.recipe_id)
-            source = Path(record.stored_path)
+            source = materialize_ref(record.stored_path)
             path = self.analysis.file_copy(source) if self.analysis else (self.files.file_copy(source) if self.files else None)
             loaded = file_service.load_into_workspace(self.ws, record, path=path, protect=True)
             is_output = record.kind == "output"

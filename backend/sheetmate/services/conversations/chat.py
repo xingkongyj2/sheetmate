@@ -54,6 +54,7 @@ from sheetmate.agent.tools.contracts import AgentContext
 from sheetmate.agent.tools.registry import ToolRegistry
 from sheetmate.agent.memory.short_term.task_state import advance_task
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import materialize_ref, ref_exists
 from sheetmate.core.observability.conversation_log import (
     bind_trace,
     current_trace,
@@ -138,7 +139,7 @@ def _image_parts(records: list[FileRecord]) -> list[dict[str, Any]]:
     for record in records:
         if not ((record.profile or {}).get("media_type") or "").startswith("image/"):
             continue
-        url = model_image_data_url(Path(record.stored_path))
+        url = model_image_data_url(materialize_ref(record.stored_path))
         encoded_size += len(url)
         if encoded_size > _MAX_IMAGE_REQUEST_BYTES:
             raise ServiceError("本条消息的图片内容过大，请减少图片数量或压缩后重试")
@@ -1742,7 +1743,7 @@ async def _history(conversation_id: str, llm: Any, emit: Any, *, current_message
                 record = db.get(FileRecord, file_id)
                 if record is None or not ((record.profile or {}).get("media_type") or "").startswith("image/"):
                     continue
-                if (not Path(record.stored_path).is_file() or not file_service.can_access_in_conversation(
+                if (not ref_exists(record.stored_path) or not file_service.can_access_in_conversation(
                     db, record, conversation_id=conv.id, customer_id=conv.customer_id,
                 )):
                     continue

@@ -10,7 +10,9 @@ import logging
 import re
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import tempfile
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -19,6 +21,19 @@ from sqlalchemy import and_, delete, event, func, or_, select
 from sqlalchemy.orm import Session
 
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import (
+    delete_ref,
+    get_storage,
+    guess_content_type,
+    is_remote_ref,
+    is_using_remote_storage,
+    make_output_key,
+    make_upload_key,
+    materialize_ref,
+    ref_exists,
+    ref_stat,
+    staging_root,
+)
 from sheetmate.db.models import (
     Conversation,
     Customer,
@@ -49,6 +64,7 @@ from sheetmate.services.memory.table_profiles import (
     FILE_VERSION_KEY,
     content_digest,
     file_version,
+    stored_file_version,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,12 +88,17 @@ def _prune_empty_storage_parents(path: Path) -> None:
 @event.listens_for(Session, "after_commit")
 def _remove_deleted_files(db: Session) -> None:
     paths = set(db.info.pop("deleted_file_paths", set())) | set(db.info.pop("deleted_aux_paths", set()))
+    db.info.pop("rollback_delete_refs", None)
+    db.info.pop("rollback_unlink_paths", None)
     for path in paths:
         try:
-            file_path = Path(path)
-            file_path.unlink(missing_ok=True)
-            _prune_empty_storage_parents(file_path)
-        except OSError:
+            if is_remote_ref(path):
+                delete_ref(path)
+            else:
+                file_path = Path(path)
+                file_path.unlink(missing_ok=True)
+                _prune_empty_storage_parents(file_path)
+        except Exception:
             logger.warning("无法清理已解除所有关联的文件 %s", path, exc_info=True)
     for callback in db.info.pop("after_commit_cleanup", []):
         try:
@@ -91,6 +112,16 @@ def _cancel_deleted_files(db: Session) -> None:
     db.info.pop("deleted_file_paths", None)
     db.info.pop("deleted_aux_paths", None)
     db.info.pop("after_commit_cleanup", None)
+    for ref in set(db.info.pop("rollback_delete_refs", set())):
+        try:
+            delete_ref(ref)
+        except Exception:
+            logger.warning("事务回滚后清理远端对象失败 %s", ref, exc_info=True)
+    for path in set(db.info.pop("rollback_unlink_paths", set())):
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def defer_after_commit(db: Session, callback) -> None:
@@ -256,20 +287,41 @@ def save_upload(
         db, original_name, customer_id=customer_id, conversation_id=conversation_id, user_id=user.id
     )
     file_id = f"f_{uuid.uuid4().hex[:10]}"
-    folder = settings.uploads_dir / owner_dir(customer_id, conversation_id)
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"{file_id}_{name}"
-    path.write_bytes(data)
-    try:
-        profile = profile_file(path)
-    except ReadError as exc:
-        path.unlink(missing_ok=True)
-        raise ServiceError(str(exc)) from exc
+    owner = owner_dir(customer_id, conversation_id)
+    storage = get_storage()
+    if storage.is_remote:
+        with TemporaryDirectory(prefix="sheetmate_upload_") as tmp_dir:
+            tmp_path = Path(tmp_dir) / f"{file_id}_{name}"
+            tmp_path.write_bytes(data)
+            try:
+                profile = profile_file(tmp_path)
+            except ReadError as exc:
+                raise ServiceError(str(exc)) from exc
+        object_key = make_upload_key(owner, file_id, name)
+        stored_ref = storage.put_bytes(object_key, data, content_type=guess_content_type(name))
+        meta = storage.stat(stored_ref)
+        if meta is not None:
+            ver = dict(profile.get(FILE_VERSION_KEY) or {})
+            ver.update({"size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag})
+            profile[FILE_VERSION_KEY] = ver
+            profile["oss_mtime_ns"] = meta.mtime_ns
+        db.info.setdefault("rollback_delete_refs", set()).add(stored_ref)
+    else:
+        folder = settings.uploads_dir / owner
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{file_id}_{name}"
+        path.write_bytes(data)
+        try:
+            profile = profile_file(path)
+        except ReadError as exc:
+            path.unlink(missing_ok=True)
+            raise ServiceError(str(exc)) from exc
+        stored_ref = str(path)
     profile["original_filename"] = filename
     if for_run:
         profile["run_input"] = True
     record = FileRecord(
-        id=file_id, customer_id=customer_id, conversation_id=conversation_id, filename=name, stored_path=str(path),
+        id=file_id, customer_id=customer_id, conversation_id=conversation_id, filename=name, stored_path=stored_ref,
         size=len(data), kind=kind if kind in KIND_LABELS else "input", profile=profile, created_by=user.id,
     )
     db.add(record)
@@ -306,9 +358,32 @@ def register_output(db: Session, *, path: Path, filename: str, customer_id: str 
     name = unique_filename(db, filename, customer_id=customer_id, conversation_id=conversation_id, user_id=user_id,
                            only_kind="output", run_id=run_id, intermediate=delivery_status == "intermediate",
                            occupied=occupied)
+    size = path.stat().st_size
+    storage = get_storage()
+    if storage.is_remote:
+        owner = owner_dir(customer_id, conversation_id)
+        object_key = make_output_key(owner, path.name)
+        stored_ref = storage.put_file(object_key, path, content_type=guess_content_type(name))
+        meta = storage.stat(stored_ref)
+        if meta is not None:
+            if isinstance(profile.get(FILE_VERSION_KEY), dict):
+                ver = dict(profile[FILE_VERSION_KEY])
+                ver.update({"size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag})
+                profile[FILE_VERSION_KEY] = ver
+            profile["oss_mtime_ns"] = meta.mtime_ns
+        db.info.setdefault("rollback_delete_refs", set()).add(stored_ref)
+        try:
+            resolved_path = path.resolve()
+            if resolved_path.is_relative_to(staging_root().resolve()):
+                defer_after_commit(db, lambda target=resolved_path: target.unlink(missing_ok=True))
+                db.info.setdefault("rollback_unlink_paths", set()).add(str(resolved_path))
+        except OSError:
+            pass
+    else:
+        stored_ref = str(path)
     record = FileRecord(
         id=f"f_{uuid.uuid4().hex[:10]}", customer_id=customer_id, conversation_id=conversation_id, run_id=run_id,
-        filename=name, stored_path=str(path), size=path.stat().st_size, kind="output",
+        filename=name, stored_path=stored_ref, size=size, kind="output",
         profile=profile, created_by=user_id,
     )
     db.add(record)
@@ -592,7 +667,7 @@ def finalize_delivery(db: Session, *, conversation_id: str, candidate_file_ids: 
             continue  # 本轮重试阶段已自动清理的旧候选
         if record.kind != "output" or record.conversation_id != conversation_id:
             raise ServiceError("无法确认本轮生成文件的归属，尚未交付结果。")
-        if file_id in final_set and not Path(record.stored_path).is_file():
+        if file_id in final_set and not ref_exists(record.stored_path):
             raise ServiceError("新的正式结果文件不存在，不能替换已有文件。")
         candidates[file_id] = record
     conversation = db.get(Conversation, conversation_id) if replacements else None
@@ -604,7 +679,7 @@ def finalize_delivery(db: Session, *, conversation_id: str, candidate_file_ids: 
                 or profile.get("intermediate") or profile.get("delivery_status") not in {None, "final"}
                 or not can_access_in_conversation(db, record, conversation_id=conversation_id,
                                                   customer_id=conversation.customer_id)
-                or not Path(record.stored_path).is_file()):
+                or not ref_exists(record.stored_path)):
             raise ServiceError("只能替换当前会话或客户可访问的已交付结果文件。")
         replacements_to_check.append(record)
     retired = [record for record in replacements_to_check
@@ -657,6 +732,17 @@ def _replacement_visible_to_all_references(db: Session, record: FileRecord, fina
 
 
 def _stamp(record: FileRecord) -> int:
+    if is_remote_ref(record.stored_path):
+        profile = record.profile or {}
+        ver = profile.get(FILE_VERSION_KEY)
+        if isinstance(ver, dict) and isinstance(ver.get("mtime_ns"), int) and ver["mtime_ns"] > 0:
+            return ver["mtime_ns"] // 1_000_000
+        oss_mtime = profile.get("oss_mtime_ns")
+        if isinstance(oss_mtime, int) and oss_mtime > 0:
+            return oss_mtime // 1_000_000
+        if record.created_at is not None:
+            return int(record.created_at.timestamp() * 1000)
+        return int(record.size or 0)
     try:
         return Path(record.stored_path).stat().st_mtime_ns // 1_000_000
     except OSError:
@@ -678,7 +764,7 @@ def file_media_type(record: FileRecord) -> str:
 
 def get_file(db: Session, file_id: str) -> FileRecord:
     record = db.get(FileRecord, file_id)
-    if record is None or not Path(record.stored_path).is_file():
+    if record is None or not ref_exists(record.stored_path):
         raise NotFound("文件不存在或已被删除")
     return record
 
@@ -781,7 +867,7 @@ def _recipe_file_ids(db: Session, customer_id: str, recipe_id: str) -> set[str]:
             candidates = list(db.scalars(select(FileRecord).where(customer_file_condition(customer_id),
                                                                  FileRecord.filename == item["source_file"],
                                                                  FileRecord.kind != "output")))
-            candidates = [candidate for candidate in candidates if Path(candidate.stored_path).is_file()]
+            candidates = [candidate for candidate in candidates if ref_exists(candidate.stored_path)]
             linked = set(db.scalars(select(FileConversation.file_id).where(
                 FileConversation.conversation_id == origin))) if origin else set()
             candidates.sort(key=lambda candidate: (0 if origin and candidate.conversation_id == origin
@@ -1018,7 +1104,7 @@ def batch_remove_files(db: Session, user: User, file_ids: list[str], *,
 
 
 def preview(record: FileRecord, sheet: str | None = None, offset: int = 0, limit: int = 50, *, path: Path | None = None) -> dict[str, Any]:
-    source = path or Path(record.stored_path)
+    source = path or materialize_ref(record.stored_path)
     if source.suffix.lower() in IMAGE_SUFFIXES:
         raise ServiceError("图片不支持表格预览，请使用图片预览")
     if source.suffix.lower() == ".zip":
@@ -1052,7 +1138,17 @@ def list_files(db: Session, *, customer_id: str | None = None, conversation_id: 
         stmt = stmt.where(current_file_condition())
     if kinds:
         stmt = stmt.where(FileRecord.kind.in_(kinds))
-    records = [record for record in db.scalars(stmt) if not available_only or Path(record.stored_path).is_file()]
+    raw_records = list(db.scalars(stmt))
+    if not available_only:
+        records = raw_records
+    else:
+        remote_count = sum(1 for r in raw_records if is_remote_ref(r.stored_path))
+        if remote_count > 4:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                flags = list(pool.map(lambda r: ref_exists(r.stored_path), raw_records))
+            records = [r for r, ok in zip(raw_records, flags) if ok]
+        else:
+            records = [record for record in raw_records if ref_exists(record.stored_path)]
     if not include_run_scoped:
         records = exclude_run_scoped(db, records)
     return records
@@ -1074,15 +1170,14 @@ def load_into_workspace(ws: Workspace, record: FileRecord, *, path: Path | None 
     """把文件的每个 sheet 存成工作区里的一张表。期望结果文件的表名用「期望_sheet名」。
 
     protect：对话工作区用——联系方式和地址换成令牌后再存（见 sheetmate.services.privacy.workspace）。"""
-    source = Path(record.stored_path)
     profile = dict(getattr(record, "profile", None) or {})
-    version = file_version(source, profile.get(FILE_VERSION_KEY))
+    version = stored_file_version(record.stored_path, profile.get(FILE_VERSION_KEY))
     same_version = (profile.get(FILE_VERSION_KEY) or {}).get("sha256") == version["sha256"]
     original_bytes = path is None or content_digest(path) == version["sha256"]
     if profile.get("file_only") and same_version and original_bytes:
         return []
     if sheets is None:  # 调用方刚读取过同一份内容（例如新建文件登记后立即载入）时直接复用
-        sheets = read_workbook(path) if path is not None else _read_file_copy(source)
+        sheets = read_workbook(path) if path is not None else _read_file_copy(materialize_ref(record.stored_path))
     if original_bytes:
         if not same_version:
             # 旧画像没有可验证的版本，或原件已更新：仅对本次实际读取的数据重新画像。
@@ -1155,12 +1250,16 @@ def export_tables(ws: Workspace, sheets: list[tuple[str, str]], path: Path) -> l
 _PRECOMPRESSED_SUFFIXES = {".xlsx", ".xlsm", ".zip", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
-def build_download_zip(entries: list[tuple[str, str, Path]]) -> Path:
+def build_download_zip(entries: list[tuple[str, str, str | Path]]) -> Path:
     """将多个结果文件打包为临时 zip（逐个先按脱敏规则还原真实内容与文件名），供批量下载。"""
     import secrets
     from sheetmate.services.privacy.workspace import restored_download, restored_filename
 
-    folder = settings.data_dir / "privacy" / "downloads"
+    folder = (
+        Path(tempfile.gettempdir()) / "sheetmate_downloads"
+        if is_using_remote_storage()
+        else settings.data_dir / "privacy" / "downloads"
+    )
     folder.mkdir(parents=True, exist_ok=True)
     archive_path = folder / f"batch_{secrets.token_hex(8)}.zip"
     used: set[str] = set()
@@ -1181,7 +1280,8 @@ def build_download_zip(entries: list[tuple[str, str, Path]]) -> Path:
                             break
                         number += 1
                 used.add(arcname.casefold())
-                source_path, temporary = restored_download(stored_path, file_id)
+                local_source = materialize_ref(stored_path)
+                source_path, temporary = restored_download(local_source, file_id)
                 try:
                     compression = (zipfile.ZIP_STORED
                                    if Path(arcname).suffix.lower() in _PRECOMPRESSED_SUFFIXES

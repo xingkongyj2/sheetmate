@@ -5,11 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sheetmate.db.session import Base
-from sheetmate.db.models.common import new_id, now
+from sheetmate.db.models.common import LongText, new_id, now
 
 
 class FormulaRecord(Base):
@@ -71,7 +71,7 @@ class RecipeProfile(Base):
 
     recipe_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     customer_id: Mapped[str] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
-    summary: Mapped[str] = mapped_column(Text, default="")
+    summary: Mapped[str] = mapped_column(LongText, default="")
     summary_by: Mapped[str] = mapped_column(String(16), default="ai")
     summary_policy_version: Mapped[int] = mapped_column(Integer, default=0)
     summary_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -89,16 +89,16 @@ class Run(Base):
     user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     recipe_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     recipe_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    request_text: Mapped[str] = mapped_column(Text, default="")
+    request_text: Mapped[str] = mapped_column(LongText, default="")
     status: Mapped[str] = mapped_column(String(16), default="running")  # running/success/failed/escalated
     steps: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
-    tool_sequence: Mapped[str] = mapped_column(Text, default="")
+    tool_sequence: Mapped[str] = mapped_column(LongText, default="")
     validation: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     verification: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     input_file_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
     output_file_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    error: Mapped[str] = mapped_column(Text, default="")
-    summary: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(LongText, default="")
+    summary: Mapped[str] = mapped_column(LongText, default="")
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

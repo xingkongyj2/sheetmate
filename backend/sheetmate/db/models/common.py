@@ -5,6 +5,12 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
+from sqlalchemy import Text
+from sqlalchemy.dialects.mysql import LONGTEXT as MYSQL_LONGTEXT
+
+# MySQL 默认 TEXT 上限仅 64 KB，长对话内容、工具输出和摘要需映射为 LONGTEXT（4 GB）。
+LongText = Text().with_variant(MYSQL_LONGTEXT, "mysql")
+
 
 def new_id(prefix: str) -> str:
     """生成带前缀的短 ID，例如 c_3f2a9b1c0d（客户）、cv_...（会话）。"""

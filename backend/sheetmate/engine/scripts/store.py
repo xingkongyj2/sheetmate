@@ -1,4 +1,9 @@
-"""Immutable Python source files referenced by execution records and recipe nodes."""
+"""Immutable Python source files referenced by execution records and recipe nodes.
+
+支持本地磁盘与远端 OSS 透明切换：
+- 本地模式（STORAGE_BACKEND=local）：存放在 data/scripts/<script_id>.py|.json；
+- 远端模式（STORAGE_BACKEND=s3/oss）：直接存入对象存储 scripts/<script_id>.py|.json，不在本地目录持久化。
+"""
 
 from __future__ import annotations
 
@@ -10,6 +15,11 @@ from typing import Any
 from uuid import uuid4
 
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import (
+    StorageError,
+    get_storage,
+    make_script_key,
+)
 
 _SCRIPT_ID = re.compile(r"scr_[0-9a-f]{32}\Z")
 MAX_SCRIPT_BYTES = 100_000
@@ -61,10 +71,26 @@ def _source(code: str) -> str:
 def save_script(code: str, title: str = "") -> dict[str, str]:
     """Create a new source version. Existing files are never overwritten."""
     code, title = _source(code), normalize_script_title(title)
-    folder = _folder()
     script_id = f"scr_{uuid4().hex}"
     filename = f"{script_id}.py"
     metadata = {"script_id": script_id, "script_title": title, "script_filename": filename}
+    storage = get_storage()
+    if storage.is_remote:
+        py_key = make_script_key(script_id, "py")
+        meta_key = make_script_key(script_id, "json")
+        py_ref = storage.put_bytes(py_key, code.encode("utf-8"), content_type="text/x-python; charset=utf-8")
+        try:
+            storage.put_bytes(
+                meta_key,
+                json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+                content_type="application/json; charset=utf-8",
+            )
+        except BaseException:
+            storage.delete(py_ref)
+            raise
+        return metadata
+
+    folder = _folder()
     source_path, metadata_path = folder / filename, folder / f"{script_id}.json"
     try:
         with source_path.open("x", encoding="utf-8") as source:
@@ -81,6 +107,17 @@ def save_script(code: str, title: str = "") -> dict[str, str]:
 def _read_metadata(script_id: str) -> dict[str, Any]:
     if not isinstance(script_id, str) or not _SCRIPT_ID.fullmatch(script_id):
         raise ValueError("脚本 ID 不正确")
+    storage = get_storage()
+    if storage.is_remote:
+        meta_ref = storage.make_ref(make_script_key(script_id, "json"))
+        raw = storage.get_bytes(meta_ref)
+        if len(raw) > 16_000:
+            raise ValueError("脚本元数据超过大小限制")
+        metadata = json.loads(raw.decode("utf-8"))
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("script_title"), str):
+            raise ValueError("脚本元数据已损坏")
+        return metadata
+
     metadata_path = _folder() / f"{script_id}.json"
     if metadata_path.is_symlink():
         raise ValueError("脚本文件不能是符号链接")
@@ -94,16 +131,33 @@ def _read_metadata(script_id: str) -> dict[str, Any]:
 
 
 def read_script(script_id: str) -> dict[str, str]:
+    storage = get_storage()
     try:
         metadata = _read_metadata(script_id)
+        if storage.is_remote:
+            py_ref = storage.make_ref(make_script_key(script_id, "py"))
+            raw = storage.get_bytes(py_ref)
+            if len(raw) > MAX_SCRIPT_BYTES:
+                raise ValueError("脚本文件超过大小限制")
+            return {
+                "script_id": script_id,
+                "script_title": normalize_script_title(metadata["script_title"]),
+                "script_filename": f"{script_id}.py",
+                "code": _source(raw.decode("utf-8")),
+            }
+
         source_path = _folder() / f"{script_id}.py"
         if source_path.is_symlink():
             raise ValueError("脚本文件不能是符号链接")
         if source_path.stat().st_size > MAX_SCRIPT_BYTES:
             raise ValueError("脚本文件超过大小限制")
-        return {"script_id": script_id, "script_title": normalize_script_title(metadata["script_title"]),
-                "script_filename": f"{script_id}.py", "code": _source(source_path.read_text(encoding="utf-8"))}
-    except OSError as exc:
+        return {
+            "script_id": script_id,
+            "script_title": normalize_script_title(metadata["script_title"]),
+            "script_filename": f"{script_id}.py",
+            "code": _source(source_path.read_text(encoding="utf-8")),
+        }
+    except (OSError, StorageError, UnicodeDecodeError) as exc:
         raise ValueError("脚本文件不存在或无法读取，请重新生成脚本") from exc
 
 
@@ -146,15 +200,39 @@ def bind_script(script_id: str, *, user_id: int | None = None, customer_id: str 
     """Remember the initial owner; copying an ID elsewhere cannot change ownership."""
     if not (user_id is not None or customer_id or conversation_id or global_access):
         return
+    storage = get_storage()
     with _BIND_LOCK:
         read_script(script_id)
+        if storage.is_remote:
+            meta_key = make_script_key(script_id, "json")
+            meta_ref = storage.make_ref(meta_key)
+            metadata = json.loads(storage.get_bytes(meta_ref).decode("utf-8"))
+            if isinstance(metadata.get("origin"), dict):
+                return
+            metadata["origin"] = {
+                "user_id": user_id,
+                "customer_id": customer_id,
+                "conversation_id": conversation_id,
+                "global_access": bool(global_access),
+            }
+            storage.put_bytes(
+                meta_key,
+                json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+                content_type="application/json; charset=utf-8",
+            )
+            return
+
         metadata_path = _folder() / f"{script_id}.json"
         with metadata_path.open(encoding="utf-8") as source:
             metadata = json.load(source)
         if isinstance(metadata.get("origin"), dict):
             return
-        metadata["origin"] = {"user_id": user_id, "customer_id": customer_id,
-                              "conversation_id": conversation_id, "global_access": bool(global_access)}
+        metadata["origin"] = {
+            "user_id": user_id,
+            "customer_id": customer_id,
+            "conversation_id": conversation_id,
+            "global_access": bool(global_access),
+        }
         temporary = metadata_path.with_suffix(f".{uuid4().hex}.tmp")
         try:
             with temporary.open("x", encoding="utf-8") as target:
@@ -162,3 +240,43 @@ def bind_script(script_id: str, *, user_id: int | None = None, customer_id: str 
             temporary.replace(metadata_path)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def iter_script_records() -> list[tuple[str, dict[str, Any], tuple[str, str]]]:
+    """列举所有已保存脚本的 (script_id, metadata, (meta_ref, py_ref))，供延迟清理使用。"""
+    storage = get_storage()
+    items: list[tuple[str, dict[str, Any], tuple[str, str]]] = []
+    if storage.is_remote:
+        try:
+            keys = storage.list_keys("scripts")
+        except StorageError:
+            return []
+        for key in keys:
+            name = key.rsplit("/", 1)[-1]
+            if not (name.startswith("scr_") and name.endswith(".json")):
+                continue
+            sid = name[:-5]
+            if not _SCRIPT_ID.fullmatch(sid):
+                continue
+            meta_ref = storage.make_ref(key)
+            py_ref = storage.make_ref(make_script_key(sid, "py"))
+            try:
+                metadata = json.loads(storage.get_bytes(meta_ref).decode("utf-8"))
+                if isinstance(metadata, dict):
+                    items.append((sid, metadata, (meta_ref, py_ref)))
+            except (OSError, StorageError, ValueError, TypeError):
+                continue
+        return items
+
+    folder = settings.data_dir / "scripts"
+    if not folder.is_dir():
+        return []
+    for metadata_path in folder.glob("scr_*.json"):
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            sid = metadata.get("script_id")
+            if isinstance(sid, str) and _SCRIPT_ID.fullmatch(sid) and isinstance(metadata, dict):
+                items.append((sid, metadata, (str(metadata_path), str(folder / f"{sid}.py"))))
+        except (OSError, ValueError, TypeError):
+            continue
+    return items

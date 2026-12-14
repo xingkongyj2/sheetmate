@@ -32,6 +32,14 @@ from sqlalchemy.orm import Session
 
 from sheetmate.core.config.settings import settings
 from sheetmate.core.errors import ServiceError
+from sheetmate.core.storage import (
+    is_using_remote_storage,
+    materialize_ref,
+    ref_bytes,
+    ref_exists,
+    ref_stat,
+    staging_root,
+)
 from sheetmate.db.models import FileRecord, User, now
 from sheetmate.engine.scripts.store import resolve_script_code
 from sheetmate.recipe.definition.schema import Recipe, check_recipe, new_recipe_id
@@ -262,10 +270,11 @@ def build_logic(recipe: Recipe, *, summary: str, memories: list[str], mapping: d
 def _content_digest(path: str) -> str | None:
     """文件内容的指纹。Excel 只看各工作表里的值：重新保存会改写时间戳，字节不同但表格内容一样的两份算同一份。"""
     try:
-        if Path(path).suffix.lower() in {".xlsx", ".xlsm"}:
+        local = materialize_ref(path)
+        if local.suffix.lower() in {".xlsx", ".xlsm"}:
             import openpyxl
 
-            workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            workbook = openpyxl.load_workbook(local, read_only=True, data_only=True)
             try:
                 digest = hashlib.sha256()
                 for sheet in workbook.worksheets:
@@ -275,11 +284,11 @@ def _content_digest(path: str) -> str | None:
                 return digest.hexdigest()
             finally:
                 workbook.close()
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        return hashlib.sha256(local.read_bytes()).hexdigest()
     except Exception:  # noqa: BLE001 - 打不开的文件退回按字节比较，再不行就不去重
         try:
-            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        except OSError:
+            return hashlib.sha256(ref_bytes(path)).hexdigest()
+        except Exception:
             return None
 
 
@@ -340,8 +349,8 @@ def build_exact_package(recipe: Recipe, inputs: list[FileRecord], outputs: list[
         output_items = [(record, f"{OUTPUT_DIR}/{safe or PurePosixPath(arc).name}")]
     if len(input_items) + len(output_items) > MAX_PACKAGE_FILES:
         raise ServiceError(f"这个流程的样例文件太多（超过 {MAX_PACKAGE_FILES} 个），请先清理不再需要的文件再导出")
-    readable = [(r, arc) for r, arc in (*input_items, *output_items) if Path(r.stored_path).is_file()]
-    if sum(Path(r.stored_path).stat().st_size for r, _ in readable) > MAX_UNPACKED_BYTES:
+    readable = [(r, arc) for r, arc in (*input_items, *output_items) if ref_exists(r.stored_path)]
+    if sum((ref_stat(r.stored_path).size if ref_stat(r.stored_path) else r.size) for r, _ in readable) > MAX_UNPACKED_BYTES:
         raise ServiceError("这个流程的样例文件总共太大，无法导出")
     readable_set = set(readable)
     manifest = {
@@ -359,7 +368,7 @@ def build_exact_package(recipe: Recipe, inputs: list[FileRecord], outputs: list[
         archive.writestr(MARKER_FILE, json.dumps(manifest, ensure_ascii=False, indent=2))
         archive.writestr(DEFINITION_FILE, json.dumps(definition, ensure_ascii=False, indent=2))
         for record, arc in readable:
-            archive.write(record.stored_path, arc)
+            archive.write(materialize_ref(record.stored_path), arc)
     return buffer.getvalue()
 
 
@@ -377,8 +386,8 @@ def build_package(recipe: Recipe, inputs: list[FileRecord], outputs: list[FileRe
         output_items = [(record, f"{OUTPUT_DIR}/{safe or PurePosixPath(arc).name}")]
     if len(input_items) + len(output_items) > MAX_PACKAGE_FILES:
         raise ServiceError(f"这个流程的样例文件太多（超过 {MAX_PACKAGE_FILES} 个），请先清理不再需要的文件再导出")
-    readable = [(r, arc) for r, arc in (*input_items, *output_items) if Path(r.stored_path).is_file()]
-    if sum(Path(r.stored_path).stat().st_size for r, _ in readable) > MAX_UNPACKED_BYTES:
+    readable = [(r, arc) for r, arc in (*input_items, *output_items) if ref_exists(r.stored_path)]
+    if sum((ref_stat(r.stored_path).size if ref_stat(r.stored_path) else r.size) for r, _ in readable) > MAX_UNPACKED_BYTES:
         raise ServiceError("这个流程的样例文件总共太大，无法导出")
     readable_inputs = [arc for r, arc in input_items if (r, arc) in readable]
     readable_outputs = [arc for r, arc in output_items if (r, arc) in readable]
@@ -403,7 +412,7 @@ def build_package(recipe: Recipe, inputs: list[FileRecord], outputs: list[FileRe
         archive.writestr(MARKER_FILE, json.dumps(manifest, ensure_ascii=False, indent=2))
         archive.writestr(LOGIC_FILE, logic)
         for record, arc in readable:
-            archive.write(record.stored_path, arc)
+            archive.write(materialize_ref(record.stored_path), arc)
     return buffer.getvalue()
 
 
@@ -555,12 +564,12 @@ def import_package(db: Session, *, data: bytes, filename: str, customer_id: str,
         for rec in candidates:
             if rec.kind != kind:
                 continue
-            path = Path(rec.stored_path)
-            if path.is_file() and path.stat().st_size == len(raw_bytes):
+            meta = ref_stat(rec.stored_path)
+            if meta is not None and meta.size == len(raw_bytes):
                 try:
-                    if hashlib.sha256(path.read_bytes()).hexdigest() == incoming_hash:
+                    if hashlib.sha256(ref_bytes(rec.stored_path)).hexdigest() == incoming_hash:
                         return rec
-                except OSError:
+                except Exception:
                     continue
         return None
 
@@ -635,12 +644,12 @@ def import_package(db: Session, *, data: bytes, filename: str, customer_id: str,
             return None
         incoming_hash = hashlib.sha256(raw_bytes).hexdigest()
         for rec in candidates:
-            path = Path(rec.stored_path)
-            if path.is_file() and path.stat().st_size == len(raw_bytes):
+            meta = ref_stat(rec.stored_path)
+            if meta is not None and meta.size == len(raw_bytes):
                 try:
-                    if hashlib.sha256(path.read_bytes()).hexdigest() == incoming_hash:
+                    if hashlib.sha256(ref_bytes(rec.stored_path)).hexdigest() == incoming_hash:
                         return rec
-                except OSError:
+                except Exception:
                     continue
         return None
 
@@ -653,7 +662,8 @@ def import_package(db: Session, *, data: bytes, filename: str, customer_id: str,
                 out_record = reused_out
             else:
                 safe_name = file_service.safe_filename(orig_name)
-                folder = settings.outputs_dir / file_service.owner_dir(customer_id, None)
+                base_dir = staging_root() if is_using_remote_storage() else settings.outputs_dir
+                folder = base_dir / file_service.owner_dir(customer_id, None)
                 folder.mkdir(parents=True, exist_ok=True)
                 out_path = folder / f"imp_{uuid4().hex[:8]}_{safe_name}"
                 out_path.write_bytes(raw_bytes)

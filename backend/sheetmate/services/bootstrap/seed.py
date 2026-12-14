@@ -15,6 +15,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import materialize_ref
 from sheetmate.db.session import init_db, session_scope
 from sheetmate.db.models import Customer, User
 from sheetmate.services.bootstrap.samples import DEFAULT_OWNER, demo_recipe_body, write_samples
@@ -74,10 +75,10 @@ def seed_demo(user_id: int) -> None:
         run_id = run.id
         fee_record, owner_record = records["fees_sep"], records["owners"]
         sources = {
-            "运费明细": InputSource("运费明细", path=Path(fee_record.stored_path), file_id=fee_record.id, filename=fee_record.filename),
-            "店铺归属": InputSource("店铺归属", path=Path(owner_record.stored_path), file_id=owner_record.id, filename=owner_record.filename),
+            "运费明细": InputSource("运费明细", path=materialize_ref(fee_record.stored_path), file_id=fee_record.id, filename=fee_record.filename),
+            "店铺归属": InputSource("店铺归属", path=materialize_ref(owner_record.stored_path), file_id=owner_record.id, filename=owner_record.filename),
         }
-        expected_path = Path(records["expected_sep"].stored_path)
+        expected_path = materialize_ref(records["expected_sep"].stored_path)
         mapping = memory_service.field_mapping_for(db, customer_id)
 
     runner = RecipeRunner(recipe, FormulaLibrary(), run_service.run_workspaces.get(run_id), field_mapping=mapping, run_id=run_id)

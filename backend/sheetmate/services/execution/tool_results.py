@@ -10,11 +10,11 @@ import json
 import re
 from typing import Any
 
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from sheetmate.core.security.payload import canonical, sanitize_tool_payload
 from sheetmate.db.models import AgentExecution, AgentToolOutput, User
+from sheetmate.db.session import insert_ignore
 from sheetmate.services.conversations.service import get_conversation
 from sheetmate.core.errors import Forbidden, NotFound, ServiceError
 
@@ -50,12 +50,12 @@ def save_tool_result(db: Session, *, user_id: int, conversation_id: str, tool_na
     identity = canonical([user_id, conversation_id, conversation.customer_id, execution_id,
                           call_id, tool_name, branch_id, digest])
     result_id = "tr_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    db.execute(insert(AgentToolOutput).values(
+    insert_ignore(db, AgentToolOutput, dict(
         id=result_id, conversation_id=conversation_id, user_id=user_id,
         customer_id=conversation.customer_id, execution_id=execution_id,
         call_id=call_id, tool_name=tool_name[:128], branch_id=branch_id, payload=encoded,
         digest=digest, characters=len(encoded), sanitized_fields=count,
-    ).on_conflict_do_nothing(index_elements=["id"]))
+    ), index_elements=["id"])
     db.flush()
     return {"result_id": result_id, "sha256": digest, "total_chars": len(encoded),
             "sections": sorted((set(safe) & SECTIONS) | {"payload"}), "sanitized_fields": count}

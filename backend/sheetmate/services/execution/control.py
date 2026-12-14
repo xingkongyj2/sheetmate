@@ -12,12 +12,13 @@ from typing import Any
 from sqlalchemy import select
 
 from sheetmate.core.config.settings import settings
+from sheetmate.core.storage import ref_exists
 from sheetmate.db.session import session_scope
 from sheetmate.db.models import AgentExecution, AgentToolReceipt, Conversation, Message, User
 from sheetmate.services.conversations import service as conversations
 from sheetmate.services.execution import state as state_store
 from sheetmate.services.files import service as files
-from sheetmate.services.memory.table_profiles import FILE_VERSION_KEY, cached_content_digest
+from sheetmate.services.memory.table_profiles import FILE_VERSION_KEY, stored_content_digest
 from sheetmate.core.errors import Conflict, ServiceError
 from sheetmate.services.execution.jobs import Job, jobs
 
@@ -34,11 +35,10 @@ def input_snapshot(db: Any, conv: Conversation, baseline: dict[str, Any] | None 
     for record in records:
         if baseline is not None and record.kind == "output" and record.id not in previous:
             continue
-        path = Path(record.stored_path)
-        if path.is_file():
+        if ref_exists(record.stored_path):
             previous_version = (record.profile or {}).get(FILE_VERSION_KEY)
-            identities[record.id] = cached_content_digest(
-                path, previous=previous_version if isinstance(previous_version, dict) else None,
+            identities[record.id] = stored_content_digest(
+                record.stored_path, previous=previous_version if isinstance(previous_version, dict) else None,
             )
         else:
             identities[record.id] = "missing"

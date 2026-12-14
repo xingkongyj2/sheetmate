@@ -12,6 +12,7 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
@@ -101,6 +102,47 @@ class Settings:
     # OOXML 结构编辑：auto=原件含 openpyxl 会丢失的对象时启用；always=可行时一律启用；off=关闭
     ooxml_edit: str = "auto"
 
+    # ---- 数据库配置（空则回退本地 SQLite data/app.db）----
+    database_url: str = ""
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+    db_pool_recycle: int = 1800
+    db_pool_timeout: int = 30
+    db_echo: bool = False
+
+    # ---- 对象存储配置（local=本地磁盘，s3/oss=S3 兼容对象存储）----
+    storage_backend: str = "local"
+    oss_endpoint: str = ""
+    oss_region: str = "cn-east-1"
+    oss_bucket: str = ""
+    oss_prefix: str = ""
+    oss_access_key_id: str = ""
+    oss_secret_access_key: str = ""
+    oss_session_token: str = ""
+    oss_addressing_style: str = "path"
+    oss_force_path_style: bool = False
+    oss_signature_version: str = "s3v4"
+    oss_verify_ssl: str = "1"
+    oss_payload_signing: str = "auto"
+    oss_request_checksum: str = "when_required"
+    oss_response_checksum: str = "when_required"
+    oss_connect_timeout: int = 10
+    oss_read_timeout: int = 120
+    oss_max_retries: int = 4
+    oss_multipart_threshold_mb: int = 16
+    oss_multipart_chunk_mb: int = 8
+    oss_local_cache_dir: str = ""
+    oss_cache_max_mb: int = 512
+    oss_meta_cache_ttl: float = 30.0
+
+    @property
+    def is_remote_storage(self) -> bool:
+        return (self.storage_backend or "local").strip().lower() != "local"
+
+    @property
+    def effective_database_url(self) -> str:
+        return self.database_url or f"sqlite:///{self.db_path}"
+
     # ---- 派生路径：所有本地数据都在 data_dir 下 ----
     @property
     def db_path(self) -> Path:
@@ -138,8 +180,41 @@ class Settings:
         return self.data_dir / "secret.key"
 
     def ensure_dirs(self) -> None:
-        for path in (self.data_dir, self.uploads_dir, self.outputs_dir, self.workspaces_dir, self.runs_dir):
+        dirs = [self.data_dir, self.workspaces_dir, self.runs_dir]
+        if not self.is_remote_storage:
+            dirs.extend([self.uploads_dir, self.outputs_dir])
+        for path in dirs:
             path.mkdir(parents=True, exist_ok=True)
+
+
+def _normalize_database_url(url: str) -> str:
+    raw = url.strip()
+    if not raw:
+        return ""
+    if raw.startswith("mysql://"):
+        raw = "mysql+pymysql://" + raw[len("mysql://"):]
+    if raw.startswith("mysql+"):
+        parsed = urlsplit(raw)
+        params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        params.setdefault("charset", "utf8mb4")
+        raw = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(params), parsed.fragment))
+    return raw
+
+
+def _resolve_database_url() -> str:
+    explicit = _env("DATABASE_URL", "")
+    if explicit:
+        return _normalize_database_url(explicit)
+    host = _env("MYSQL_HOST", "")
+    if not host:
+        return ""
+    port = _env("MYSQL_PORT", "3306") or "3306"
+    user = quote_plus(_env("MYSQL_USER", "root"))
+    password = quote_plus(_env("MYSQL_PASSWORD", ""))
+    database = _env("MYSQL_DATABASE", "sheetmate") or "sheetmate"
+    charset = _env("MYSQL_CHARSET", "utf8mb4") or "utf8mb4"
+    auth = f"{user}:{password}@" if password else f"{user}@"
+    return f"mysql+pymysql://{auth}{host}:{port}/{database}?charset={charset}"
 
 
 def _ooxml_edit_mode() -> str:
@@ -150,6 +225,7 @@ def _ooxml_edit_mode() -> str:
 def _load_settings() -> Settings:
     data_dir = Path(_env("SHEETMATE_DATA_DIR", str(BACKEND_DIR / "data"))).expanduser().resolve()
     origins = [o.strip() for o in _env("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
+    storage_backend = _env("STORAGE_BACKEND", "local").lower() or "local"
     return Settings(
         data_dir=data_dir,
         host=_env("HOST", "127.0.0.1"),
@@ -165,6 +241,35 @@ def _load_settings() -> Settings:
         frontend_dist=Path(_env("FRONTEND_DIST", str(PROJECT_DIR / "frontend" / "dist"))),
         cors_origins=origins,
         ooxml_edit=_ooxml_edit_mode(),
+        database_url=_resolve_database_url(),
+        db_pool_size=_env_int("DB_POOL_SIZE", 10),
+        db_max_overflow=_env_int("DB_MAX_OVERFLOW", 20),
+        db_pool_recycle=_env_int("DB_POOL_RECYCLE", 1800),
+        db_pool_timeout=_env_int("DB_POOL_TIMEOUT", 30),
+        db_echo=_env_bool("DB_ECHO", False),
+        storage_backend=storage_backend,
+        oss_endpoint=_env("OSS_ENDPOINT", ""),
+        oss_region=_env("OSS_REGION", "cn-east-1") or "cn-east-1",
+        oss_bucket=_env("OSS_BUCKET", ""),
+        oss_prefix=_env("OSS_PREFIX", ""),
+        oss_access_key_id=_env("OSS_ACCESS_KEY_ID", ""),
+        oss_secret_access_key=_env("OSS_SECRET_ACCESS_KEY", ""),
+        oss_session_token=_env("OSS_SESSION_TOKEN", ""),
+        oss_addressing_style=_env("OSS_ADDRESSING_STYLE", "path").lower() or "path",
+        oss_force_path_style=_env_bool("OSS_FORCE_PATH_STYLE", False),
+        oss_signature_version=_env("OSS_SIGNATURE_VERSION", "s3v4") or "s3v4",
+        oss_verify_ssl=_env("OSS_VERIFY_SSL", "1") or "1",
+        oss_payload_signing=_env("OSS_PAYLOAD_SIGNING", "auto") or "auto",
+        oss_request_checksum=_env("OSS_REQUEST_CHECKSUM", "when_required"),
+        oss_response_checksum=_env("OSS_RESPONSE_CHECKSUM", "when_required"),
+        oss_connect_timeout=_env_int("OSS_CONNECT_TIMEOUT", 10),
+        oss_read_timeout=_env_int("OSS_READ_TIMEOUT", 120),
+        oss_max_retries=_env_int("OSS_MAX_RETRIES", 4),
+        oss_multipart_threshold_mb=_env_int("OSS_MULTIPART_THRESHOLD_MB", 16),
+        oss_multipart_chunk_mb=_env_int("OSS_MULTIPART_CHUNK_MB", 8),
+        oss_local_cache_dir=_env("OSS_LOCAL_CACHE_DIR", ""),
+        oss_cache_max_mb=_env_int("OSS_CACHE_MAX_MB", 512),
+        oss_meta_cache_ttl=_env_float("OSS_META_CACHE_TTL", 30.0),
     )
 
 

@@ -27,6 +27,7 @@ from sheetmate.services.privacy import service as privacy_service
 from sheetmate.services.privacy.workspace import restored_download, restored_filename
 from sheetmate.services.workflows import node_edit as node_edit_service
 from sheetmate.core.errors import Forbidden, NotFound, ServiceError
+from sheetmate.core.storage import materialize_ref
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -91,12 +92,12 @@ async def download_zip(body: DownloadZipBody, user: User = Depends(current_user)
         raise ServiceError("请至少选择一个文件")
     if len(ids) > 1000:
         raise ServiceError("单次打包下载最多支持 1000 个文件")
-    entries: list[tuple[str, str, Path]] = []
+    entries: list[tuple[str, str, str]] = []
     with session_scope() as db:
         for fid in ids:
             record = file_service.get_file(db, fid)
             _check(db, user, record)
-            entries.append((record.id, record.filename, Path(record.stored_path)))
+            entries.append((record.id, record.filename, record.stored_path))
     privacy_service.start()
     raw_name = (body.filename or "").strip() or f"批量结果_{len(entries)}个文件.zip"
     safe_name = file_service.safe_filename(restored_filename(raw_name))
@@ -240,25 +241,30 @@ async def download(file_id: str, user: User = Depends(current_user)) -> FileResp
     # 脱敏状态随时会变（开关、手动选择）：浏览器不能缓存，每次都取最新的
     download_name = file_service.safe_filename(restored_filename(record.filename))
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(download_name)}", "Cache-Control": "no-store"}
-    path, temporary = await asyncio.to_thread(restored_download, Path(record.stored_path), record.id)
+    def _prepare_download() -> tuple[Path, bool]:
+        local_source = materialize_ref(record.stored_path)
+        return restored_download(local_source, record.id)
+
+    path, temporary = await asyncio.to_thread(_prepare_download)
     return FileResponse(path, headers=headers, media_type=media_type,
                         background=BackgroundTask(path.unlink, missing_ok=True) if temporary else None)
 
 
 @router.get("/{file_id}/image")
-def image_preview(file_id: str, user: User = Depends(current_user)) -> FileResponse:
+async def image_preview(file_id: str, user: User = Depends(current_user)) -> FileResponse:
     with session_scope() as db:
         record = file_service.get_file(db, file_id)
         _check(db, user, record)
         media_type = inspection.image_media_type(record)
         filename = record.filename
         stored_path = record.stored_path
+    local_path = await asyncio.to_thread(materialize_ref, stored_path)
     headers = {
         "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
         "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
     }
-    return FileResponse(stored_path, headers=headers, media_type=media_type)
+    return FileResponse(local_path, headers=headers, media_type=media_type)
 
 
 @router.delete("/{file_id}")

@@ -14,6 +14,10 @@ from typing import Any
 _DATA = Path(tempfile.mkdtemp(prefix="sheetmate_test_"))
 os.environ["SHEETMATE_DATA_DIR"] = str(_DATA)
 os.environ["SEED_DEMO"] = "1"
+# 隔离开发者本地 .env 里的 MySQL / OSS 配置，除非显式通过 SHEETMATE_TEST_* 指定
+os.environ["DATABASE_URL"] = os.environ.get("SHEETMATE_TEST_DATABASE_URL", "")
+os.environ["MYSQL_HOST"] = os.environ.get("SHEETMATE_TEST_MYSQL_HOST", "")
+os.environ["STORAGE_BACKEND"] = os.environ.get("SHEETMATE_TEST_STORAGE_BACKEND", "local")
 os.environ.setdefault("OOXML_EDIT", "auto")  # 不受开发者本机配置影响；可在命令行用 OOXML_EDIT=always|off 做对照回归
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

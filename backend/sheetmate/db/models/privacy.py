@@ -8,10 +8,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from sheetmate.db.models.common import now
+from sheetmate.db.models.common import LongText, now
 from sheetmate.db.session import Base
 
 
@@ -26,7 +26,7 @@ class PrivacyFile(Base):
     mode: Mapped[str] = mapped_column(String(16), default="rules")  # model_rules / rules
     model: Mapped[str | None] = mapped_column(String(160), nullable=True)
     sheets: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)  # 工作表 → 被保护的列
-    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(LongText, nullable=True)
     # 是在上传文件时识别的（upload），还是用到这个文件的那轮对话里才识别的（chat）
     source: Mapped[str] = mapped_column(String(16), default="chat", server_default="chat")
     # 上传的原文件有没有已经被改成脱敏版：空 = 还没有（原文件是真实内容）；"copy:…" = 文件格式没法原地改，只给 AI 和查看用脱敏副本；
@@ -47,7 +47,7 @@ class PrivacyEvent(Base):
     user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     level: Mapped[str] = mapped_column(String(8), default="info")  # info / warn / error
     kind: Mapped[str] = mapped_column(String(16))  # 启动 / 识别 / 发送检查 / 还原 / 拦截 / 错误
-    text: Mapped[str] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(LongText)
     detail: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now)

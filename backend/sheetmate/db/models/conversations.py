@@ -5,11 +5,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from sheetmate.db.session import Base
-from sheetmate.db.models.common import new_id, now
+from sheetmate.db.models.common import LongText, new_id, now
 
 
 class Conversation(Base):
@@ -25,7 +25,7 @@ class Conversation(Base):
     title: Mapped[str] = mapped_column(String(200), default="新对话")
     mode: Mapped[str] = mapped_column(String(16), default="analyze")  # analyze / modify / create
     # 历史太长时压缩出的上下文摘要（TabClaw 的 auto-compact），以及它覆盖到的最后一条消息 id
-    context_summary: Mapped[str] = mapped_column(Text, default="")
+    context_summary: Mapped[str] = mapped_column(LongText, default="")
     summary_until: Mapped[int] = mapped_column(Integer, default=0)
     # Durable source references for the current task; independent of lossy chat summaries.
     task_state: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
@@ -47,7 +47,7 @@ class Message(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
     role: Mapped[str] = mapped_column(String(16))  # user / assistant
-    content: Mapped[str] = mapped_column(Text, default="")
+    content: Mapped[str] = mapped_column(LongText, default="")
     # 执行过程事件（工具调用、结果表、Recipe 步骤、文件…），刷新页面后用来还原右侧执行明细
     events: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     meta: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # 模式、附件等
