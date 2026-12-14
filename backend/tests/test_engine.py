@@ -149,3 +149,40 @@ def test_db_migration_adds_missing_columns(tmp_path):
         profile = raw.execute("SELECT recipe_id, summary, summary_by, summary_policy_version FROM recipe_profiles").fetchone()
     assert row == ("老客户", "ai", "", 0)
     assert profile == ("r_1", "旧流程说明", "ai", 0)
+
+
+def test_script_sandbox_mode_selection_and_fail_closed(tmp_path, monkeypatch):
+    from sheetmate.engine.scripts import runner as script_runner
+
+    root = tmp_path / "run"
+    root.mkdir()
+    monkeypatch.setattr(script_runner.sys, "platform", "linux")
+
+    # 1. 默认 auto 模式下 Linux 缺少 bwrap 必须拒绝执行（Fail-Closed），并给出明确指引
+    monkeypatch.setenv("SCRIPT_SANDBOX_MODE", "auto")
+    monkeypatch.setattr(script_runner.shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError) as exc_info:
+        script_runner._sandbox_command(root)
+    assert "bubblewrap" in str(exc_info.value)
+    assert "SCRIPT_SANDBOX_MODE=container" in str(exc_info.value)
+
+    # 2. Linux 有 bwrap 时，auto / bwrap 模式都会使用 bwrap --unshare-all
+    monkeypatch.setattr(script_runner.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    cmd_auto = script_runner._sandbox_command(root)
+    assert cmd_auto[0] == "/usr/bin/bwrap" and "--unshare-all" in cmd_auto
+
+    monkeypatch.setenv("SCRIPT_SANDBOX_MODE", "bwrap")
+    cmd_bwrap = script_runner._sandbox_command(root)
+    assert cmd_bwrap[0] == "/usr/bin/bwrap"
+
+    # 3. 显式配置 container 模式时，即使没有 bwrap 也直接走受限子进程命令（由容器/Pod 安全策略兜底隔离）
+    monkeypatch.setenv("SCRIPT_SANDBOX_MODE", "container")
+    monkeypatch.setattr(script_runner.shutil, "which", lambda _name: None)
+    cmd_container = script_runner._sandbox_command(root)
+    assert cmd_container[0] == str(script_runner._venv_python())
+    assert str(root / "worker.py") in cmd_container
+
+    # 4. 非法模式名直接报错
+    monkeypatch.setenv("SCRIPT_SANDBOX_MODE", "disabled")
+    with pytest.raises(ValueError, match="SCRIPT_SANDBOX_MODE"):
+        script_runner._sandbox_mode()

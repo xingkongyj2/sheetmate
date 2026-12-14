@@ -162,6 +162,8 @@ def init_db() -> None:
 
 def _ensure_indexes(conn) -> None:
     """为老库补齐模型上新增的索引（幂等），避免消息/文件/记忆/运行记录全表扫描。"""
+    import sheetmate.db.models  # noqa: F401  # 确保所有 ORM 模型都已注册到 Base.metadata
+
     inspector = inspect(conn)
     for table in Base.metadata.sorted_tables:
         if not inspector.has_table(table.name):
@@ -177,6 +179,8 @@ def _add_missing_columns(conn) -> list[str]:
 
     新列一律允许为空；模型里写了标量默认值的，同时作为数据库默认值（MySQL 的 TEXT/JSON/BLOB 除外）。
     """
+    import sheetmate.db.models  # noqa: F401  # 确保所有 ORM 模型都已注册到 Base.metadata
+
     inspector = inspect(conn)
     preparer = conn.dialect.identifier_preparer
     is_mysql = conn.dialect.name == "mysql"

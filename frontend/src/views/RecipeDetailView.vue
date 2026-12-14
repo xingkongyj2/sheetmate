@@ -140,7 +140,18 @@ const shownFiles = computed(() => workflowFiles([...(recipe.value?.files ?? []),
 
 // ---- 版本：点开看这个版本的详情和改动 ----
 const openedVersion = ref<RecipeVersion | null>(null)
-const versionSource = (v: RecipeVersion) => (v.created_by === 'human' ? '人工修改' : v.version <= 1 ? 'AI 生成' : 'AI 修订')
+const versionSource = (v: RecipeVersion) => (
+  v.created_by === 'human'
+    ? '人工修改'
+    : v.version <= 1
+      ? 'AI 生成'
+      : v.note?.includes('自动修复')
+        ? 'AI 自动修复'
+        : 'AI 修订'
+)
+const noteTitle = (note?: string) => (note || '').split('\n')[0]?.trim() || ''
+const noteDetail = (note?: string) => (note || '').split('\n').slice(1).map((line) => line.trim()).filter(Boolean).join(' · ')
+const reloadAll = () => { void Promise.all([load(), loadVersions()]) }
 
 // ---- 操作 ----
 const flowView = ref<InstanceType<typeof RecipeFlow> | null>(null)
@@ -236,7 +247,7 @@ async function removeRecipe() {
       <RecipeOverview v-if="tab === 'overview'" class="mt-8" :recipe="body" :flow="recipe.flow" :files="shownFiles" :states="states" />
 
       <!-- 运行记录：按天分组，每组自带标题和卡片 -->
-      <RecipeRunsList v-else-if="tab === 'runs'" class="mt-8" :recipe-id="recipe.recipe_id" :recipe-name="recipe.name" :customer-id="recipe.customer_id" @changed="load" />
+      <RecipeRunsList v-else-if="tab === 'runs'" class="mt-8" :recipe-id="recipe.recipe_id" :recipe-name="recipe.name" :customer-id="recipe.customer_id" @changed="reloadAll" />
 
       <!-- 版本历史：点开看这个版本的完整信息和改动 -->
       <section v-else class="mt-8">
@@ -252,12 +263,13 @@ async function removeRecipe() {
                 <span>v{{ v.version }}</span>
               </span>
               <span class="min-w-0 flex-1">
-                <span class="flex min-w-0 items-center gap-2">
-                  <span class="truncate text-[14.5px] font-semibold leading-snug" :class="v.note ? 'text-ink' : 'text-faint'">{{ v.note || '未填写版本说明' }}</span>
-                  <span v-if="v.latest" class="ver-current-pill">
+                <span class="flex min-w-0 items-start gap-2">
+                  <span class="line-clamp-2 break-words text-[14.5px] font-semibold leading-snug" :class="v.note ? 'text-ink' : 'text-faint'" :title="v.note || undefined">{{ noteTitle(v.note) || '未填写版本说明' }}</span>
+                  <span v-if="v.latest" class="ver-current-pill mt-0.5">
                     <span class="size-1.5 rounded-full bg-success" aria-hidden="true" />当前版本
                   </span>
                 </span>
+                <span v-if="noteDetail(v.note)" class="mt-1 line-clamp-2 break-words text-xs leading-5 text-mute">{{ noteDetail(v.note) }}</span>
                 <span class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-mute">
                   <span v-if="versionSource(v) !== v.note">{{ versionSource(v) }}</span>
                   <span v-if="versionSource(v) !== v.note && v.runs !== undefined" class="text-faint" aria-hidden="true">·</span>
@@ -309,10 +321,10 @@ async function removeRecipe() {
       toolbar-placement="hidden" :inline-canvas="false"
       :flow="recipe.flow" :states="states"
       :context="{ title: recipe.name, recipeId: recipe.recipe_id, version: recipe.version, customerId: recipe.customer_id, conversationId: recipe.conversation_id, recipe: recipe.recipe, files, runId: latestRun?.run_id }"
-      @changed="load"
+      @changed="reloadAll"
     />
     <RecipeVersionDialog v-if="openedVersion" :key="openedVersion.version" :recipe-id="recipeId" :item="openedVersion" @close="openedVersion = null" />
-    <RunRecipeDialog v-if="running && recipe" :customer-id="customer?.id" :recipe="customer ? { ...recipe, files: workflowFiles([...recipe.files, ...customer.files]) } : recipe" @close="running = false" @done="load" />
+    <RunRecipeDialog v-if="running && recipe" :customer-id="customer?.id" :recipe="customer ? { ...recipe, files: workflowFiles([...recipe.files, ...customer.files]) } : recipe" @close="running = false" @done="reloadAll" />
   </div>
 </template>
 

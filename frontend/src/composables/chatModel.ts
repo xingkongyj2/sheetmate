@@ -107,7 +107,7 @@ export interface RecipeProgress {
   runStatus?: string
   runSummary?: string
   escalation?: string
-  saved?: { recipe_id: string; version: number; name: string; verification?: unknown; flow?: RecipeFlowData }
+  saved?: { recipe_id: string; version: number; name: string; versionNote?: string; verification?: unknown; flow?: RecipeFlowData }
   file?: FileArtifact
   files?: FileArtifact[]
   failed?: string
@@ -461,7 +461,14 @@ function mergeRecipeEvent(p: RecipeProgress, e: AgentEvent): boolean {
     case 'recipe_completed':
     case 'recipe_saved':
       p.saved = e.type === 'recipe_saved'
-        ? { recipe_id: e.recipe_id, version: e.version, name: e.name, verification: e.verification, flow: e.flow }
+        ? {
+            recipe_id: e.recipe_id,
+            version: e.version,
+            name: e.name,
+            versionNote: typeof e.version_note === 'string' ? e.version_note : undefined,
+            verification: e.verification,
+            flow: e.flow,
+          }
         : undefined
       if (e.type === 'recipe_saved') {
         p.deleted = false

@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import asyncio
 from copy import deepcopy
+import re
 import shutil
 import threading
 import time
@@ -1957,3 +1958,165 @@ def escalation_report(step: RecipeStep, attempts: list[dict[str, Any]], max_repa
         hint = "可以把这条报告发给 AI，让它按新的数据情况修订这一步。"
     lines.append(f"建议：{hint}")
     return "\n".join(lines)
+
+
+_NOTE_SECTION_RE = re.compile(r"^(处理对象|问题依据|实际修改|调整内容|修正说明|校验目标)\s*[：:]\s*(.*)$")
+_NOTE_BOILERPLATE = (
+    "执行未通过，具体错误未记录为可展示说明",
+    "本次未提供具体修改说明，将以重新执行与校验结果确认是否生效",
+)
+
+
+def _clean_note_text(value: Any, limit: int = 200) -> str:
+    """将错误或修复说明整理为单行、可读、无内部 ID 与原始栈追踪的摘要文本。"""
+    if not isinstance(value, str):
+        return ""
+    raw = re.sub(r"```[\s\S]*?(?:```|$)", "", value).strip()
+    if not raw:
+        return ""
+    if "Traceback (most recent call last):" in raw or '\n  File "' in raw:
+        before = re.split(r'Traceback \(most recent call last\):|\n\s*File "', raw)[0].strip()
+        if before:
+            raw = before
+        else:
+            tail = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith('File "')]
+            raw = tail[-1] if tail else raw
+    raw = re.sub(r"\b(?:recipe_id|run_id|file_id|tool_call_id|result_call_id)\s*[=:]\s*[A-Za-z0-9_-]+", "", raw)
+    raw = re.sub(r"\b(?:rcp|run|scr|script|call)_[A-Za-z0-9_-]+\b", "", raw)
+    raw = re.sub(r"\b(?:cv|f)_[a-f0-9]{8,}\b", "", raw, flags=re.I)
+    raw = re.sub(r"\s+", " ", raw).strip(" \t\r\n；;")
+    return raw if len(raw) <= limit else raw[:limit].rstrip("，,；;：:") + "…"
+
+
+def _parse_repair_explanation(explanation: Any) -> dict[str, list[str]]:
+    """解析修复说明中的结构化段落（问题依据、实际修改、调整内容等），兼容纯文本说明。"""
+    parsed: dict[str, list[str]] = {
+        "causes": [],
+        "actual_changes": [],
+        "adjustments": [],
+        "unlabeled": [],
+    }
+    if not isinstance(explanation, str) or not explanation.strip():
+        return parsed
+    text = re.sub(r"^修正方案\s*[：:]\s*", "", explanation.strip())
+    current_bucket: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = _NOTE_SECTION_RE.match(line)
+        if match:
+            label, content = match.group(1), match.group(2).strip()
+            if label == "问题依据":
+                current_bucket = "causes"
+            elif label == "实际修改":
+                current_bucket = "actual_changes"
+            elif label in {"调整内容", "修正说明"}:
+                current_bucket = "adjustments"
+            else:
+                current_bucket = None
+            if current_bucket and content and not any(bp in content for bp in _NOTE_BOILERPLATE):
+                parsed[current_bucket].append(content)
+        else:
+            cleaned_line = re.sub(r"^(?:自动修复|修正说明)\s*[：:]\s*", "", line).strip()
+            if not cleaned_line or any(bp in cleaned_line for bp in _NOTE_BOILERPLATE):
+                continue
+            if current_bucket:
+                if parsed[current_bucket]:
+                    parsed[current_bucket][-1] = f"{parsed[current_bucket][-1]} {cleaned_line}"
+                else:
+                    parsed[current_bucket].append(cleaned_line)
+            else:
+                parsed["unlabeled"].append(cleaned_line)
+    return parsed
+
+
+def _dedupe_note_parts(parts: list[str], limit: int) -> str:
+    unique: list[str] = []
+    for part in parts:
+        cleaned = _clean_note_text(part, limit).rstrip("。.")
+        if not cleaned:
+            continue
+        if any(cleaned == existing or cleaned in existing for existing in unique):
+            continue
+        unique = [existing for existing in unique if existing not in cleaned]
+        unique.append(cleaned)
+    joined = "；".join(unique)
+    return joined if len(joined) <= limit else joined[:limit].rstrip("，,；;：:") + "…"
+
+
+def repair_version_note(report: dict[str, Any], *, base_note: str = "执行时 AI 自动修复") -> str:
+    """根据运行报告生成清晰、可追溯的版本说明（涵盖修复的步骤、调整内容与触发原因）。"""
+    repaired_ids = list(dict.fromkeys(int(sid) for sid in (report.get("repaired_steps") or []) if sid is not None))
+    if not repaired_ids:
+        return base_note
+    steps_by_id = {
+        int(item["step_id"]): item
+        for item in (report.get("steps") or [])
+        if isinstance(item, dict) and item.get("step_id") is not None
+    }
+    entries: list[dict[str, Any]] = []
+    for sid in repaired_ids:
+        step_report = steps_by_id.get(sid) or {}
+        step_name = _clean_note_text(step_report.get("name"), 40)
+        label = f"第 {sid} 步「{step_name}」" if step_name else f"第 {sid} 步"
+        attempts = [a for a in (step_report.get("attempts") or []) if isinstance(a, dict)]
+
+        parsed_attempts = [_parse_repair_explanation(a.get("explanation")) for a in attempts]
+        last_parsed = next((p for p in reversed(parsed_attempts) if any(p.values())), None)
+
+        # 触发原因优先取模型整理的业务可读「问题依据」（若有多个，后者为模型说明），否则回退到首次报错摘要。
+        cause = ""
+        for parsed in (last_parsed, *(parsed_attempts[:1])):
+            if parsed and parsed["causes"]:
+                cause = _clean_note_text(parsed["causes"][-1], 140).rstrip("。.")
+                if cause:
+                    break
+        if not cause and attempts:
+            cause = _clean_note_text(attempts[0].get("error"), 140).rstrip("。.")
+
+        # 修复内容汇总所有已核验的「实际修改」+ 最终生效那次修复的「调整内容」或纯文本说明。
+        fix_parts: list[str] = []
+        for parsed in parsed_attempts:
+            fix_parts.extend(parsed["actual_changes"])
+        if last_parsed:
+            if last_parsed["adjustments"]:
+                fix_parts.extend(last_parsed["adjustments"])
+            elif not fix_parts and last_parsed["unlabeled"]:
+                fix_parts.extend(last_parsed["unlabeled"])
+        fix = _dedupe_note_parts(fix_parts, 220)
+
+        entries.append({
+            "label": label,
+            "attempts": len(attempts),
+            "cause": cause,
+            "fix": fix,
+        })
+
+    if len(entries) == 1:
+        entry = entries[0]
+        retry_hint = f"，重试 {entry['attempts']} 次" if entry["attempts"] > 1 else ""
+        prefix = f"{base_note}（{entry['label']}{retry_hint}）"
+        fix, cause = entry["fix"], entry["cause"]
+        if fix and cause and cause not in fix:
+            return f"{prefix}：{fix}\n触发原因：{cause}"
+        if fix:
+            return f"{prefix}：{fix}"
+        if cause:
+            return f"{prefix}：已针对「{cause}」完成自动修复"
+        return prefix
+
+    header = f"{base_note}（共修复 {len(entries)} 步：{'、'.join(e['label'] for e in entries)}）"
+    lines = [header]
+    for entry in entries:
+        fix, cause = entry["fix"], entry["cause"]
+        if fix and cause and cause not in fix:
+            lines.append(f"· {entry['label']}：{fix}（触发原因：{cause}）")
+        elif fix:
+            lines.append(f"· {entry['label']}：{fix}")
+        elif cause:
+            lines.append(f"· {entry['label']}：已针对「{cause}」完成自动修复")
+        else:
+            lines.append(f"· {entry['label']}：已完成自动修复")
+    text = "\n".join(lines)
+    return text if len(text) <= 640 else text[:640].rstrip("，,；;：:") + "…"

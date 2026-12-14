@@ -197,7 +197,7 @@ def _limits(seconds, *, max_file_bytes: int = 64 * 1024 * 1024):
         _apply("RLIMIT_AS", (maximum, maximum))
 
 
-def _block_linux_process_creation():
+def _block_linux_process_creation(*, allow_fallback: bool = False):
     """bubblewrap 限制文件和网络；不可撤销的 seccomp 补充禁止派生进程。"""
     if not sys.platform.startswith("linux"):
         return
@@ -213,6 +213,8 @@ def _block_linux_process_creation():
         audit_architecture = 0xC00000B7  # AUDIT_ARCH_AARCH64
         denied = [220, 221, 281, 435]
     else:
+        if allow_fallback:
+            return
         raise RuntimeError("当前 Linux 架构缺少脚本子进程隔离规则，未执行脚本")
 
     class Filter(ctypes.Structure):
@@ -235,6 +237,8 @@ def _block_linux_process_creation():
     program = Program(len(instructions), array)
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.prctl(22, 2, ctypes.byref(program)) != 0:
+        if allow_fallback:
+            return
         raise RuntimeError("无法启用脚本子进程隔离，未执行脚本")
 
 
@@ -260,7 +264,7 @@ def main():
     response = {"ok": False, "error": "", "checks": checks, "tables": {}, "result": {},
                 "deliver_files": [], "display_tables": []}
     try:
-        _block_linux_process_creation()
+        _block_linux_process_creation(allow_fallback=manifest.get("sandbox_mode") == "container")
         code = (root / "script.py").read_text(encoding="utf-8")
         exec(compile(code, "<sheetmate-script>", "exec"), scope, scope)
         output_tables = scope.get("result_tables")

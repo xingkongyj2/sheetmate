@@ -9,7 +9,7 @@ import pandas as pd
 from sheetmate.engine.tables.sql import sanitize_table_name
 from sheetmate.engine.tables.workspace import TableInfo
 from sheetmate.recipe.definition.compiler import compile_from_workspace
-from sheetmate.recipe.execution.runner import InputSource, RecipeRunner, has_reviewable_output
+from sheetmate.recipe.execution.runner import InputSource, RecipeRunner, has_reviewable_output, repair_version_note
 from sheetmate.recipe.learning.learner import InputMeta, LearnContext
 from sheetmate.recipe.learning.matcher import Candidate, match_inputs
 from sheetmate.recipe.execution.pipeline import RecipePipeline
@@ -380,9 +380,12 @@ async def _stream_run_recipe(args: dict[str, Any], ctx: AgentContext) -> AsyncIt
             yield {"type": "file", **item}
     note = ""
     if runner.recipe_changed and ctx.save_recipe_requested is True and runner.report["status"] in {"success", "warning"}:
-        saved = ctx.host.store_recipe(runner.recipe, note="执行时自动修复")
-        yield {"type": "recipe_saved", **saved, "flow": runner.recipe.flow()}
-        note = f"执行中自动修复了第 {runner.report['repaired_steps']} 步，已保存为 v{saved['version']}。"
+        version_note = repair_version_note(runner.report)
+        if runner.report.get("repaired_steps"):
+            runner.recipe.created_by = "ai"
+        saved = ctx.host.store_recipe(runner.recipe, note=version_note)
+        yield {"type": "recipe_saved", **saved, "overwritten": False, "version_note": version_note, "flow": runner.recipe.flow()}
+        note = f"执行中自动修复了第 {runner.report['repaired_steps']} 步，已保存为新版本 v{saved['version']}。"
     elif runner.recipe_changed and ctx.save_recipe_requested is True:
         note = "本次执行未通过，尚未保存修复后的流程。"
     ok = runner.report["status"] not in {"failed", "escalated"}

@@ -114,6 +114,7 @@ def create_app() -> FastAPI:
             "db_dialect": engine.dialect.name,
             "storage_backend": storage.name,
             "storage_remote": storage.is_remote,
+            "script_sandbox_mode": settings.script_sandbox_mode,
         }
 
     for module in (auth, admin_api, settings_api, customers, conversations, files, recipes, runs, scripts, observability, tool_results):

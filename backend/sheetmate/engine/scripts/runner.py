@@ -28,7 +28,7 @@ import openpyxl
 import pandas as pd
 
 from sheetmate.core.config import limits
-from sheetmate.core.config.settings import BACKEND_DIR
+from sheetmate.core.config.settings import BACKEND_DIR, settings
 from sheetmate.engine.workbooks.reader import ReadError
 from sheetmate.engine.workbooks.xls_convert import LIMITATIONS
 from sheetmate.engine.workbooks.xls_worker import (
@@ -230,7 +230,15 @@ def _venv_base(python: Path) -> Path:
     return python.resolve().parent.parent
 
 
-def _sandbox_command(root: Path) -> list[str]:
+def _sandbox_mode() -> str:
+    """脚本隔离模式：auto（默认，按平台强制系统沙箱）、bwrap（强制 Linux bubblewrap）、container（受限容器模式）。"""
+    mode = (os.environ.get("SCRIPT_SANDBOX_MODE") or settings.script_sandbox_mode or "auto").strip().lower()
+    if mode not in {"auto", "bwrap", "container"}:
+        raise ValueError(f"不支持的 SCRIPT_SANDBOX_MODE={mode!r}，可选：auto / bwrap / container")
+    return mode
+
+
+def _sandbox_command(root: Path, *, mode: str | None = None) -> list[str]:
     python = _venv_python()
     real_python = python.resolve()
     venv = python.parent.parent
@@ -238,21 +246,27 @@ def _sandbox_command(root: Path) -> list[str]:
     command = [str(python), "-I", "-B", "-X", "utf8", str(worker), str(root)]
     if sys.platform == "win32":
         return command
+    sandbox_mode = _sandbox_mode() if mode is None else mode
+    if sandbox_mode == "container":
+        return command
     base = _venv_base(python)
-    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
-        def literal(path):
-            return json.dumps(str(path), ensure_ascii=False)
+    if sys.platform == "darwin":
+        if sandbox_mode == "bwrap":
+            raise RuntimeError("当前为 macOS 系统，不支持 SCRIPT_SANDBOX_MODE=bwrap")
+        if Path("/usr/bin/sandbox-exec").is_file():
+            def literal(path):
+                return json.dumps(str(path), ensure_ascii=False)
 
-        allowed = ["/System", "/usr", "/Library", "/bin", "/sbin", "/dev", "/private/preboot",
-                   "/private/var/db", "/private/etc", str(base),
-                   str(venv / "lib"), str(venv / "bin"), str(root)]
-        reads = " ".join(f"(subpath {literal(Path(path).resolve())})" for path in allowed)
-        profile = ("(version 1) (deny default) "
-                   f"(allow file-read* (literal \"/\") (literal {literal(venv / 'pyvenv.cfg')}) {reads}) "
-                   f"(allow file-write* (subpath {literal(root)}) (literal \"/dev/null\")) "
-                   f"(allow process-exec (literal {literal(python)}) (literal {literal(real_python)})) "
-                   "(allow sysctl-read)")
-        return ["/usr/bin/sandbox-exec", "-p", profile, *command]
+            allowed = ["/System", "/usr", "/Library", "/bin", "/sbin", "/dev", "/private/preboot",
+                       "/private/var/db", "/private/etc", str(base),
+                       str(venv / "lib"), str(venv / "bin"), str(root)]
+            reads = " ".join(f"(subpath {literal(Path(path).resolve())})" for path in allowed)
+            profile = ("(version 1) (deny default) "
+                       f"(allow file-read* (literal \"/\") (literal {literal(venv / 'pyvenv.cfg')}) {reads}) "
+                       f"(allow file-write* (subpath {literal(root)}) (literal \"/dev/null\")) "
+                       f"(allow process-exec (literal {literal(python)}) (literal {literal(real_python)})) "
+                       "(allow sysctl-read)")
+            return ["/usr/bin/sandbox-exec", "-p", profile, *command]
     if sys.platform.startswith("linux") and shutil.which("bwrap"):
         # 保留 venv 入口，才能发现同一环境内已安装的 pandas/openpyxl。
         args = [shutil.which("bwrap"), "--die-with-parent", "--unshare-all", "--new-session", "--proc", "/proc", "--dev", "/dev"]
@@ -265,7 +279,10 @@ def _sandbox_command(root: Path) -> list[str]:
             args.extend(["--ro-bind", config, config])
         args.extend(["--bind", str(root), str(root), "--chdir", str(root), "--", *command])
         return args
-    raise RuntimeError("当前系统没有可用的脚本隔离设施（macOS sandbox-exec 或 Linux bubblewrap），未执行脚本")
+    raise RuntimeError(
+        "当前系统没有可用的脚本隔离设施（macOS sandbox-exec 或 Linux bubblewrap），未执行脚本；"
+        "Linux 宿主机请安装 bubblewrap，若在禁止 unshare 的受限 Docker/K8s 容器中运行请显式设置 SCRIPT_SANDBOX_MODE=container"
+    )
 
 
 def _stop(process: subprocess.Popen) -> None:
@@ -570,18 +587,20 @@ def execute_script(code: str, tables: dict[str, pd.DataFrame], files: dict[str, 
                 aliases[alias] = filename
             if interrupted():
                 return outcome
+            sandbox_mode = _sandbox_mode()
             manifest = {
                 "tables": prepared,
                 "files": aliases,
                 "timeout_seconds": deadline - time.monotonic(),
                 "max_deliver_files": effective_max_deliver,
                 "max_output_file_bytes": MAX_OUTPUT_TOTAL_BYTES,
+                "sandbox_mode": sandbox_mode,
             }
             (root / "manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
                 encoding="utf-8",
             )
-            command = _sandbox_command(root)
+            command = _sandbox_command(root, mode=sandbox_mode)
             environment = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "TMPDIR": str(root), "LANG": "en_US.UTF-8",
                            "PYTHONIOENCODING": "utf-8", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
             options = {"start_new_session": True}

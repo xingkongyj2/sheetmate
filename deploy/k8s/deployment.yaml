@@ -1,0 +1,167 @@
+# SheetMate Kubernetes 部署清单（MySQL + OSS 架构）
+#
+# 部署前须知（详见 README.md「生产与云原生部署」章节）：
+# 1. 副本数必须为 1：实时任务队列（SSE JobManager）与运行中工作区当前位于单进程内存，
+#    不要设置 replicas > 1；升级策略使用 Recreate 避免双副本短暂并存。
+# 2. 脚本沙箱模式（SCRIPT_SANDBOX_MODE）：
+#    - 本清单默认使用 container 模式，适配严禁特权/unshare 的企业 K8s（非 root + drop ALL）。
+#    - 若集群允许在 Pod 内嵌套 bubblewrap，可改为 bwrap 并按需放开 securityContext。
+# 3. 存储卷：业务数据已在 MySQL、文件原件与脚本已在 OSS；PVC 仅保存设置页配置（settings.json）、
+#    secret.key、DuckDB 运行中间库与运行日志，建议 10Gi 以上。
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sheetmate-config
+  namespace: default
+data:
+  HOST: "0.0.0.0"
+  PORT: "8000"
+  MAX_UPLOAD_MB: "50"
+  # 受限 K8s Pod 默认禁止 bwrap --unshare-all，使用 container 模式由 Pod 安全策略兜底隔离
+  SCRIPT_SANDBOX_MODE: "container"
+  DB_AUTO_CREATE: "1"
+  DB_POOL_SIZE: "10"
+  DB_MAX_OVERFLOW: "20"
+  SEED_DEMO: "0"
+  ADMIN_ACCOUNT: "admin"
+  # S3 兼容对象存储（顺丰云 OSS / 缤纷云 S4 / 阿里云 OSS / MinIO 均可直接替换下面参数）
+  STORAGE_BACKEND: "s3"
+  OSS_ENDPOINT: "https://s3.bitiful.net"
+  OSS_REGION: "cn-east-1"
+  OSS_BUCKET: "your-bucket"
+  OSS_PREFIX: "sheetmate"
+  OSS_ADDRESSING_STYLE: "path"
+  OSS_SIGNATURE_VERSION: "s3v4"
+  OSS_VERIFY_SSL: "1"
+  OSS_REQUEST_CHECKSUM: "when_required"
+  OSS_RESPONSE_CHECKSUM: "when_required"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sheetmate-data
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sheetmate
+  namespace: default
+spec:
+  # 重要：当前 SSE JobManager 在进程内存中，必须保持单副本
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: sheetmate
+  template:
+    metadata:
+      labels:
+        app: sheetmate
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: sheetmate
+          # 替换为你们内部镜像仓库地址
+          image: your-registry/sheetmate:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: sheetmate-config
+            - secretRef:
+                name: sheetmate-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /app/backend/data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sheetmate-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sheetmate
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: sheetmate
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: sheetmate
+  namespace: default
+  annotations:
+    # 关闭 Ingress 缓冲并拉长超时，防止 SSE 进度流和 AI 对话被截断
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: sheetmate.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sheetmate
+                port:
+                  number: 80

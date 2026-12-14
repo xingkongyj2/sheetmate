@@ -4,7 +4,6 @@
  * 沙箱输出日志与完整事件时间线的深度视图；普通用户仍使用简洁的弹窗视图。
  */
 import {
-  Activity,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -12,14 +11,12 @@ import {
   CircleAlert,
   CircleCheck,
   CircleX,
-  Clock,
+  ClipboardCopy,
   Copy,
-  Cpu,
   Download,
   Eye,
   FileArchive,
   FileSpreadsheet,
-  HardDrive,
   LoaderCircle,
   RefreshCw,
   Search,
@@ -71,8 +68,8 @@ const openFilePreview = useFilePreview()
 type TabKey = 'steps' | 'logs' | 'files'
 const TABS: { key: TabKey; label: string }[] = [
   { key: 'steps', label: '处理节点' },
-  { key: 'logs', label: '运行日志与时间线' },
-  { key: 'files', label: '输入输出与校验' },
+  { key: 'logs', label: '运行日志' },
+  { key: 'files', label: '文件与校验' },
 ]
 const tabFromRoute = (): TabKey => TABS.find((t) => t.key === route.query.tab)?.key ?? 'steps'
 const tab = ref<TabKey>(tabFromRoute())
@@ -411,7 +408,8 @@ function applyStreamEvent(raw: AgentEvent) {
     case 'error':
       pushTimeline({ ts, elapsed_ms: elapsedMs, kind: 'error', level: 'error', title: String(raw.content || '执行出错') })
       break
-    case 'recipe_saved':
+    case 'recipe_saved': {
+      const noteFirstLine = typeof raw.version_note === 'string' ? raw.version_note.split('\n')[0]?.trim() : ''
       pushTimeline({
         ts,
         elapsed_ms: elapsedMs,
@@ -419,10 +417,18 @@ function applyStreamEvent(raw: AgentEvent) {
         level: 'info',
         title: raw.overwritten
           ? `自动修复已直接覆盖原流程/脚本（v${raw.version ?? ''}）`
-          : `自动修复已更新至流程 v${raw.version ?? ''}`,
-        detail: { recipe_id: raw.recipe_id, version: raw.version, overwritten: Boolean(raw.overwritten) },
+          : noteFirstLine
+            ? `已保存为新版本 v${raw.version ?? ''}（${noteFirstLine}）`
+            : `自动修复已保存为新版本 v${raw.version ?? ''}`,
+        detail: {
+          recipe_id: raw.recipe_id,
+          version: raw.version,
+          overwritten: Boolean(raw.overwritten),
+          ...(raw.version_note ? { version_note: raw.version_note } : {}),
+        },
       })
       break
+    }
     case 'recipe_run_done': {
       activeStepProgress.value = null
       liveStage.value = 'finished'
@@ -670,6 +676,9 @@ const displaySteps = computed<LiveStepItem[]>(() => {
 const finishedStepCount = computed(() =>
   displaySteps.value.filter((s) => ['success', 'repaired', 'warning', 'failed'].includes(s.status)).length,
 )
+const totalStepCount = computed(() => displaySteps.value.length || executionMeta.value.total_steps || 0)
+const hasFailedStep = computed(() => displaySteps.value.some((s) => s.status === 'failed'))
+const hasRepairingStep = computed(() => displaySteps.value.some((s) => s.status === 'repairing'))
 
 const executionMeta = computed<RunExecutionMeta>(() => ({
   ...(run.value?.validation?.execution_meta ?? {}),
@@ -679,33 +688,31 @@ const executionMeta = computed<RunExecutionMeta>(() => ({
 const executionModeInfo = computed(() => {
   const meta = executionMeta.value
   if (meta.mode === 'ai_logic' || (meta.logic_steps ?? 0) > 0) {
-    return { label: '含 AI 动态逻辑', tone: 'info', sub: `${meta.logic_steps || 1} 个逻辑描述步骤（每次调用模型）` }
+    return { label: '含 AI 逻辑', note: `${meta.logic_steps || 1} 步模型执行` }
   }
   if (meta.mode === 'ai_repaired' || (meta.repair_attempts ?? 0) > 0) {
-    return { label: '触发 AI 自动修复', tone: 'warn', sub: `已尝试自动修复 ${meta.repair_attempts || 1} 次` }
+    return { label: 'AI 自动修复', note: `修复 ${meta.repair_attempts || 1} 次` }
   }
   if (meta.used_ai) {
-    return { label: '调用了 AI', tone: 'info', sub: meta.used_privacy_prep ? '已先完成脱敏保护' : '模型参与执行' }
+    return { label: 'AI 参与', note: meta.used_privacy_prep ? '已脱敏' : '' }
   }
-  return { label: '纯本机录制流程', tone: 'success', sub: '直接本地执行，未调用 AI 与前置脱敏' }
+  return { label: '本地执行', note: '' }
 })
 
 const TIMING_LABELS: { key: string; label: string; color: string }[] = [
-  { key: 'privacy_ms', label: '脱敏保护', color: '#8b5cf6' },
-  { key: 'mask_files_ms', label: '脱敏副本', color: '#a78bfa' },
-  { key: 'load_inputs_ms', label: '读取输入', color: '#3b82f6' },
-  { key: 'steps_ms', label: '节点执行', color: '#14141c' },
-  { key: 'write_outputs_ms', label: '写出结果', color: '#10b981' },
-  { key: 'validate_ms', label: '结果校验', color: '#f59e0b' },
-  { key: 'deliver_files_ms', label: '整理交付', color: '#06b6d4' },
+  { key: 'privacy_ms', label: '脱敏保护', color: '#6265dc' },
+  { key: 'mask_files_ms', label: '脱敏副本', color: '#9ea0ea' },
+  { key: 'load_inputs_ms', label: '读取输入', color: '#b5b1aa' },
+  { key: 'steps_ms', label: '节点执行', color: '#16161a' },
+  { key: 'write_outputs_ms', label: '写出结果', color: '#6b6760' },
+  { key: 'validate_ms', label: '结果校验', color: '#d2cec7' },
+  { key: 'deliver_files_ms', label: '整理交付', color: '#918d86' },
 ]
 const stageTimingItems = computed(() => {
   const merged = { ...(run.value?.validation?.stage_timings ?? {}), ...liveTimings.value }
-  const items = TIMING_LABELS
+  return TIMING_LABELS
     .map((item) => ({ ...item, ms: Number(merged[item.key] ?? 0) }))
     .filter((item) => item.ms > 0)
-  const total = items.reduce((acc, item) => acc + item.ms, 0) || 1
-  return items.map((item) => ({ ...item, pct: Math.max(2, Math.round((item.ms / total) * 100)) }))
 })
 
 const progressPercent = computed(() => {
@@ -720,24 +727,14 @@ const progressPercent = computed(() => {
   return Math.min(95, Math.max(8, Math.round(((done + (hasActive ? 0.35 : 0)) / total) * 100)))
 })
 
-const bannerTone = computed<'running' | 'success' | 'warning' | 'error'>(() => {
-  if (isRunning.value) return 'running'
-  const st = run.value?.status ?? ''
-  if (['failed', 'escalated'].includes(st)) return 'error'
-  if (['warning', 'cancelled', 'interrupted', 'incomplete'].includes(st)) return 'warning'
-  return 'success'
-})
-
-const bannerTitle = computed(() => {
-  if (isRunning.value) return liveStageMessage.value || '正在执行流程…'
-  const st = run.value?.status ?? ''
-  if (st === 'success') return '执行成功'
-  if (st === 'warning') return '执行完成，存在提示'
-  if (st === 'escalated') return '执行失败，需要人工处理'
-  if (st === 'cancelled') return '已手动停止执行'
-  if (st === 'interrupted') return '执行已中断'
-  if (st === 'failed') return '执行失败'
-  return run.value?.status_label || '执行记录'
+const liveTelemetryText = computed(() => {
+  const p = activeStepProgress.value
+  if (!p) return ''
+  const parts: string[] = []
+  if (p.output_file_count) parts.push(`${p.output_file_count} 文件`)
+  else if (p.done && p.total) parts.push(`校验 ${p.done}/${p.total}`)
+  if (p.rss_mb) parts.push(`${p.rss_mb} MB`)
+  return parts.join(' · ')
 })
 
 // ---- 日志与时间线过滤 ----
@@ -844,9 +841,9 @@ const failedChecks = computed(() => checks.value.filter((c) => c.status === 'fai
 const STEP_STATUS_TEXT: Record<string, string> = {
   pending: '等待中',
   running: '执行中',
-  repairing: 'AI 修复中',
+  repairing: '修复中',
   success: '已完成',
-  repaired: '已自动修复',
+  repaired: '已修复',
   warning: '有提示',
   failed: '失败',
 }
@@ -954,7 +951,7 @@ async function loadTablePage(offset: number, limit: number) {
       </div>
     </div>
 
-    <div v-else-if="run" class="mx-auto w-full max-w-5xl px-6 pb-20 pt-6">
+    <div v-else-if="run" class="mx-auto w-full max-w-3xl px-6 pb-20 pt-6">
       <!-- 顶部导航 -->
       <nav class="flex min-w-0 items-center gap-3 text-xs text-mute" aria-label="返回">
         <RouterLink
@@ -971,60 +968,69 @@ async function loadTablePage(offset: number, limit: number) {
       </nav>
 
       <!-- 页面标题与操作 -->
-      <header class="mt-5 flex flex-wrap items-start justify-between gap-4">
-        <div class="flex min-w-0 flex-1 items-start gap-3">
+      <header class="mt-6 flex flex-wrap items-start justify-between gap-4">
+        <div class="flex min-w-0 flex-1 items-start gap-3.5">
           <RunStatusMascot :status="isRunning ? 'running' : run.status" :size="44" class="mt-0.5 shrink-0" />
           <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <h1 class="min-w-0 break-words text-xl font-semibold leading-snug tracking-tight text-ink sm:text-2xl">{{ pageTitle }}</h1>
-              <span v-if="run.recipe_version" class="rounded-md bg-ink px-1.5 py-0.5 text-[11px] font-semibold text-white">v{{ run.recipe_version }}</span>
-              <StatusPill :status="isRunning ? 'running' : run.status" :label="isRunning ? '运行中' : run.status_label" tag />
-            </div>
-            <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-mute">
+            <h1 class="min-w-0 break-words text-[22px] font-semibold leading-snug tracking-tight text-ink sm:text-2xl">{{ pageTitle }}</h1>
+            <div class="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-mute">
+              <span v-if="run.recipe_version" class="rounded-md bg-ink px-1.5 py-0.5 text-[11px] font-semibold leading-none text-white">v{{ run.recipe_version }}</span>
+              <StatusPill :status="isRunning ? 'running' : run.status" :label="isRunning ? currentStageLabel : run.status_label" />
+              <time v-if="startedAtText" :datetime="run.created_at" class="tabular-nums">{{ startedAtText }}</time>
               <button
                 type="button"
-                class="inline-flex items-center gap-1 rounded-md bg-paper px-2 py-0.5 font-mono text-[11px] text-ink transition hover:bg-line/50"
-                title="点击复制运行 ID"
+                class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11.5px] text-faint transition hover:bg-paper hover:text-ink"
+                title="复制运行 ID"
                 @click="copyText(run.run_id, 'id')"
               >
                 <span>{{ run.run_id }}</span>
                 <Check v-if="copied === 'id'" class="size-3 text-success" />
-                <Copy v-else class="size-3 text-faint" />
+                <Copy v-else class="size-3" />
               </button>
-              <span class="tabular-nums">开始于 {{ startedAtText }}</span>
               <span v-if="streamConnected" class="inline-flex items-center gap-1 text-info">
-                <span class="size-1.5 animate-pulse rounded-full bg-info" />实时流已连接
+                <span class="size-1.5 animate-pulse rounded-full bg-info" />实时
               </span>
             </div>
           </div>
         </div>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <div class="flex shrink-0 items-center gap-2">
           <button
             v-if="isRunning"
             type="button"
-            class="btn-line h-9 gap-1.5 border-error/30 px-3.5 text-xs text-error hover:bg-error/5"
+            class="btn-line h-9 gap-1.5 border-error/25 px-3.5 text-xs text-error hover:bg-error/5"
             :disabled="stopping"
             @click="stopExecution"
           >
             <LoaderCircle v-if="stopping" class="size-3.5 animate-spin" />
-            <Square v-else class="size-3.5 fill-current" />
-            {{ stopping ? '停止中…' : '停止执行' }}
+            <Square v-else class="size-3 fill-current" />
+            {{ stopping ? '停止中…' : '停止' }}
           </button>
-          <button type="button" class="btn-line h-9 gap-1.5 px-3 text-xs" @click="copyDiagnostics">
-            <Check v-if="copied === 'diag'" class="size-3.5 text-success" />
-            <Copy v-else class="size-3.5" />
-            复制诊断信息
+          <button
+            type="button"
+            class="btn-line size-9 justify-center p-0 text-mute hover:text-ink"
+            title="复制诊断信息"
+            aria-label="复制诊断信息"
+            @click="copyDiagnostics"
+          >
+            <Check v-if="copied === 'diag'" class="size-4 text-success" />
+            <ClipboardCopy v-else class="size-4" />
           </button>
-          <button type="button" class="btn-line size-9 justify-center p-0" title="刷新状态" aria-label="刷新状态" @click="load(true)">
+          <button
+            type="button"
+            class="btn-line size-9 justify-center p-0 text-mute hover:text-ink"
+            title="刷新"
+            aria-label="刷新"
+            @click="load(true)"
+          >
             <RefreshCw class="size-4" />
           </button>
           <button
             v-if="!isRunning"
             type="button"
-            class="btn-line size-9 justify-center border-error/25 p-0 text-error hover:bg-error/5"
-            title="删除这条运行记录"
-            aria-label="删除这条运行记录"
+            class="btn-line size-9 justify-center p-0 text-mute hover:border-error/30 hover:bg-error/5 hover:text-error"
+            title="删除记录"
+            aria-label="删除记录"
             @click="removeExecution"
           >
             <Trash2 class="size-4" />
@@ -1032,154 +1038,118 @@ async function loadTablePage(offset: number, limit: number) {
         </div>
       </header>
 
-      <!-- 顶部状态与实时诊断卡 -->
-      <section class="mt-6 rounded-2xl border p-4 sm:p-5" :class="`banner-${bannerTone}`" role="status">
-        <div class="flex flex-wrap items-center gap-3">
-          <span class="status-circle" :class="`is-${bannerTone}`" aria-hidden="true">
-            <LoaderCircle v-if="bannerTone === 'running'" class="size-4.5 animate-spin" />
-            <Check v-else-if="bannerTone === 'success'" class="size-4.5 stroke-[2.4]" />
-            <TriangleAlert v-else-if="bannerTone === 'warning'" class="size-4" />
-            <X v-else class="size-4.5 stroke-[2.4]" />
-          </span>
-          <div class="min-w-0 flex-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="rounded-full bg-white/90 px-2.5 py-0.5 text-[11px] font-semibold text-ink shadow-2xs ring-1 ring-black/5">
-                {{ currentStageLabel }}
-              </span>
-              <span class="text-[15px] font-semibold leading-snug text-ink">{{ bannerTitle }}</span>
-            </div>
-            <p v-if="isRunning" class="mt-1 text-xs text-mute">
-              实时跟踪后端执行进度；如耗时异常，可直接在下方查看当前卡住的阶段、脚本输出与是否触发了 AI 或脱敏模型。
-            </p>
+      <!-- 核心指标与阶段耗时 -->
+      <section class="card-soft mt-6 overflow-hidden" aria-label="执行概览">
+        <!-- 运行中实时进度条 -->
+        <div v-if="isRunning" class="border-b border-[#f2f1ee] px-5 pb-3.5 pt-4">
+          <div class="flex items-center justify-between gap-3 text-xs">
+            <span class="min-w-0 truncate font-medium text-ink">{{ liveStageMessage || currentStageLabel }}</span>
+            <span class="shrink-0 font-mono tabular-nums text-faint">
+              <template v-if="liveTelemetryText">{{ liveTelemetryText }} · </template>{{ progressPercent }}%
+            </span>
           </div>
-          <div class="shrink-0 text-right">
-            <div class="font-mono text-lg font-semibold tabular-nums text-ink">
+          <div class="mt-2.5 h-1 overflow-hidden rounded-full bg-paper">
+            <div class="h-full rounded-full bg-ink transition-all duration-300" :style="{ width: `${progressPercent}%` }" />
+          </div>
+        </div>
+
+        <!-- 4 项核心指标 -->
+        <div class="metric-grid">
+          <div class="metric-cell">
+            <span class="metric-label">{{ isRunning ? '已耗时' : '总耗时' }}</span>
+            <span class="metric-num">
               {{ isRunning ? formatClock(elapsedTotalMs) : (duration(elapsedTotalMs) || '<1ms') }}
-            </div>
-            <div class="text-[11px] text-mute">{{ isRunning ? '已运行时间' : '总耗时' }}</div>
+            </span>
+          </div>
+
+          <button type="button" class="metric-cell is-clickable" @click="setTab('steps')">
+            <span class="metric-label">处理节点</span>
+            <span class="metric-num">
+              <span>{{ finishedStepCount }}</span>
+              <span class="metric-sub">/ {{ totalStepCount || '-' }}</span>
+            </span>
+            <span v-if="hasFailedStep" class="metric-note text-error">存在失败</span>
+            <span v-else-if="hasRepairingStep" class="metric-note text-info">自动修复中</span>
+          </button>
+
+          <button type="button" class="metric-cell is-clickable" @click="setTab('files')">
+            <span class="metric-label">输入 / 输出</span>
+            <span class="metric-num">
+              <span>{{ inputInfos.length }}</span>
+              <span class="metric-sub">/ {{ outputFiles.length }}</span>
+            </span>
+          </button>
+
+          <div class="metric-cell">
+            <span class="metric-label">执行方式</span>
+            <span class="metric-text">{{ executionModeInfo.label }}</span>
+            <span v-if="executionModeInfo.note" class="metric-note text-mute">{{ executionModeInfo.note }}</span>
           </div>
         </div>
 
-        <!-- 实时进度条 -->
-        <div v-if="isRunning" class="mt-3.5 h-1.5 overflow-hidden rounded-full bg-black/[0.07]">
-          <div class="h-full rounded-full bg-ink transition-all duration-300" :style="{ width: `${progressPercent}%` }" />
-        </div>
-
-        <!-- 4 项关键诊断指标 -->
-        <dl class="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-          <div class="kpi-card">
-            <dt class="flex items-center gap-1.5"><Cpu class="size-3.5 text-faint" />执行方式</dt>
-            <dd class="mt-1 flex items-center gap-1.5">
-              <span class="kpi-dot" :class="`is-${executionModeInfo.tone}`" />
-              <span class="truncate">{{ executionModeInfo.label }}</span>
-            </dd>
-            <p class="mt-0.5 truncate text-[11px] text-mute" :title="executionModeInfo.sub">{{ executionModeInfo.sub }}</p>
-          </div>
-          <div class="kpi-card">
-            <dt class="flex items-center gap-1.5"><Activity class="size-3.5 text-faint" />处理节点</dt>
-            <dd class="mt-1 tabular-nums">
-              {{ finishedStepCount }} / {{ displaySteps.length || (executionMeta.total_steps ?? 0) || '-' }}
-            </dd>
-            <p class="mt-0.5 truncate text-[11px] text-mute">
-              <template v-if="displaySteps.some((s) => s.status === 'failed')">存在失败节点</template>
-              <template v-else-if="displaySteps.some((s) => s.status === 'repairing')">正在自动修复中</template>
-              <template v-else-if="isRunning">按录制顺序逐步执行</template>
-              <template v-else>全部节点已结束</template>
-            </p>
-          </div>
-          <div class="kpi-card">
-            <dt class="flex items-center gap-1.5"><Clock class="size-3.5 text-faint" />耗时分布</dt>
-            <dd class="mt-1 tabular-nums">
-              {{ stageTimingItems.length ? `${stageTimingItems.length} 个阶段已记录` : (isRunning ? '统计中…' : (duration(elapsedTotalMs) || '<1ms')) }}
-            </dd>
-            <p class="mt-0.5 truncate text-[11px] text-mute">
-              <template v-if="stageTimingItems.length">
-                最长：{{ [...stageTimingItems].sort((a, b) => b.ms - a.ms)[0]!.label }} {{ duration([...stageTimingItems].sort((a, b) => b.ms - a.ms)[0]!.ms) }}
-              </template>
-              <template v-else>完成后展示各阶段耗时占比</template>
-            </p>
-          </div>
-          <div class="kpi-card">
-            <dt class="flex items-center gap-1.5"><HardDrive class="size-3.5 text-faint" />{{ activeStepProgress ? '实时沙箱状态' : '输入与输出' }}</dt>
-            <dd class="mt-1 tabular-nums">
-              <template v-if="activeStepProgress">
-                <span v-if="activeStepProgress.output_file_count">已生成 {{ activeStepProgress.output_file_count }} 文件</span>
-                <span v-else-if="activeStepProgress.done && activeStepProgress.total">校验 {{ activeStepProgress.done }}/{{ activeStepProgress.total }}</span>
-                <span v-else>运行中 {{ formatClock(activeStepProgress.elapsed_ms ?? 0) }}</span>
-              </template>
-              <template v-else>
-                输入 {{ inputInfos.length }} · 输出 {{ outputFiles.length }}
-              </template>
-            </dd>
-            <p class="mt-0.5 truncate text-[11px] text-mute">
-              <template v-if="activeStepProgress?.rss_mb">脚本进程内存约 {{ activeStepProgress.rss_mb }} MB</template>
-              <template v-else-if="activeStepProgress?.filename">{{ activeStepProgress.filename }}</template>
-              <template v-else-if="tables.length">保留 {{ tables.length }} 张中间表可查看</template>
-              <template v-else>{{ isRunning ? '脚本执行中…' : '可点击下方查看文件' }}</template>
-            </p>
-          </div>
-        </dl>
-
-        <!-- 阶段耗时条 -->
-        <div v-if="stageTimingItems.length" class="mt-3.5 rounded-xl bg-white/85 px-3.5 py-2.5 ring-1 ring-black/5">
-          <div class="flex h-2 overflow-hidden rounded-full bg-paper">
+        <!-- 阶段耗时分布 -->
+        <div v-if="stageTimingItems.length" class="border-t border-[#f2f1ee] px-5 py-3.5">
+          <div class="flex h-1.5 w-full gap-[2px] overflow-hidden rounded-full bg-paper/70">
             <div
               v-for="item in stageTimingItems"
               :key="item.key"
-              :style="{ width: `${item.pct}%`, background: item.color }"
-              :title="`${item.label}：${duration(item.ms)}`"
+              class="h-full min-w-[4px] first:rounded-l-full last:rounded-r-full"
+              :style="{ flexGrow: item.ms, flexBasis: 0, background: item.color }"
+              :title="`${item.label} ${duration(item.ms) || `${item.ms}ms`}`"
             />
           </div>
-          <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-mute">
+          <div class="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-mute">
             <span v-for="item in stageTimingItems" :key="item.key" class="inline-flex items-center gap-1.5 tabular-nums">
-              <span class="size-2 rounded-full" :style="{ background: item.color }" />
+              <span class="size-1.5 rounded-full" :style="{ background: item.color }" />
               <span>{{ item.label }}</span>
-              <strong class="font-medium text-ink">{{ duration(item.ms) || `${item.ms}ms` }}</strong>
+              <span class="font-mono text-ink/75">{{ duration(item.ms) || `${item.ms}ms` }}</span>
             </span>
           </div>
         </div>
-
-        <!-- 正在运行的 Python 脚本实时终端输出 -->
-        <div v-if="activeStepProgress && (activeStepProgress.stdout_tail || activeStepProgress.stderr_tail)" class="mt-3.5 overflow-hidden rounded-xl border border-line bg-[#111319] text-[#dbe6f6]">
-          <div class="flex items-center justify-between border-b border-white/10 px-3.5 py-2 text-[11px] text-white/70">
-            <span class="inline-flex items-center gap-1.5 font-medium text-white">
-              <Terminal class="size-3.5" />第 {{ activeStepProgress.step_id }} 步实时脚本输出
-            </span>
-            <span class="font-mono tabular-nums">
-              {{ formatClock(activeStepProgress.elapsed_ms ?? 0) }}
-              <template v-if="activeStepProgress.output_file_count"> · {{ activeStepProgress.output_file_count }} 文件</template>
-              <template v-if="activeStepProgress.rss_mb"> · {{ activeStepProgress.rss_mb }} MB</template>
-            </span>
-          </div>
-          <pre v-if="activeStepProgress.stdout_tail" class="max-h-44 overflow-auto whitespace-pre-wrap px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed">{{ activeStepProgress.stdout_tail }}</pre>
-          <pre v-if="activeStepProgress.stderr_tail" class="max-h-36 overflow-auto whitespace-pre-wrap border-t border-white/10 bg-[#2a1317] px-3.5 py-2.5 font-mono text-[11.5px] leading-relaxed text-[#ffb4b4]">{{ activeStepProgress.stderr_tail }}</pre>
-        </div>
-
-        <!-- 报错与异常提示 -->
-        <div
-          v-if="run.error || run.summary"
-          class="mt-3.5 whitespace-pre-wrap rounded-xl border border-error/20 bg-white/95 px-3.5 py-2.5 text-[13px] leading-6 text-error"
-          role="alert"
-        >{{ run.summary || run.error }}</div>
-        <ul
-          v-if="failedChecks.length"
-          class="mt-2.5 space-y-1 rounded-xl border border-[#f2d6a2] bg-white/90 px-3.5 py-2.5 text-xs leading-5 text-[#8a5a00]"
-        >
-          <li v-for="check in failedChecks" :key="check.rule_id" class="flex items-start gap-1.5">
-            <TriangleAlert class="mt-0.5 size-3.5 shrink-0" /><span>{{ check.message || check.description }}</span>
-          </li>
-        </ul>
       </section>
 
+      <!-- 实时脚本终端输出（仅运行中且有输出时显示） -->
+      <div
+        v-if="activeStepProgress && (activeStepProgress.stdout_tail || activeStepProgress.stderr_tail)"
+        class="mt-4 overflow-hidden rounded-2xl border border-line bg-[#14151a] text-[#e4e6eb]"
+      >
+        <div class="flex items-center justify-between border-b border-white/10 px-4 py-2 text-xs text-white/65">
+          <span class="inline-flex items-center gap-1.5 font-medium text-white">
+            <Terminal class="size-3.5" />第 {{ activeStepProgress.step_id }} 步输出
+          </span>
+          <span class="font-mono text-[11px] tabular-nums">
+            {{ formatClock(activeStepProgress.elapsed_ms ?? 0) }}
+            <template v-if="liveTelemetryText"> · {{ liveTelemetryText }}</template>
+          </span>
+        </div>
+        <pre v-if="activeStepProgress.stdout_tail" class="max-h-44 overflow-auto whitespace-pre-wrap px-4 py-3 font-mono text-[11.5px] leading-relaxed">{{ activeStepProgress.stdout_tail }}</pre>
+        <pre v-if="activeStepProgress.stderr_tail" class="max-h-36 overflow-auto whitespace-pre-wrap border-t border-white/10 bg-[#2a1317] px-4 py-3 font-mono text-[11.5px] leading-relaxed text-[#ffb4b4]">{{ activeStepProgress.stderr_tail }}</pre>
+      </div>
+
+      <!-- 报错与校验异常（仅异常时显示） -->
+      <div
+        v-if="run.error || run.summary"
+        class="mt-4 whitespace-pre-wrap rounded-2xl border border-error/20 bg-[#fef6f6] px-4 py-3 text-[13px] leading-6 text-error"
+        role="alert"
+      >{{ run.summary || run.error }}</div>
+      <ul
+        v-if="failedChecks.length"
+        class="mt-3 space-y-1.5 rounded-2xl border border-[#f2d6a2] bg-[#fffaf0] px-4 py-3 text-xs leading-5 text-[#8a5a00]"
+      >
+        <li v-for="check in failedChecks" :key="check.rule_id" class="flex items-start gap-2">
+          <TriangleAlert class="mt-0.5 size-3.5 shrink-0" /><span>{{ check.message || check.description }}</span>
+        </li>
+      </ul>
+
       <!-- 主内容标签 -->
-      <div class="mt-7 inline-flex rounded-full bg-paper/90 p-1.5" role="tablist" aria-label="执行详情分类">
+      <div class="mt-8 inline-flex rounded-full bg-paper/80 p-1.5" role="tablist" aria-label="执行详情">
         <button
           v-for="item in TABS"
           :key="item.key"
           type="button"
           role="tab"
           :aria-selected="tab === item.key"
-          class="rounded-full px-4 py-1.5 text-sm transition"
+          class="rounded-full px-4 py-1.5 text-sm transition focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink/40"
           :class="tab === item.key ? 'bg-white font-medium text-ink shadow-[0_2px_8px_rgba(34,34,66,0.08)]' : 'text-mute hover:bg-white/60 hover:text-ink'"
           @click="setTab(item.key)"
         >
@@ -1191,10 +1161,16 @@ async function loadTablePage(offset: number, limit: number) {
       </div>
 
       <!-- 1. 处理节点 -->
-      <section v-if="tab === 'steps'" class="mt-6 space-y-4">
-        <ol v-if="displaySteps.length" class="rounded-2xl border border-line bg-white p-2">
+      <section v-if="tab === 'steps'" class="mt-6 space-y-8">
+        <ol v-if="displaySteps.length" class="step-card">
           <li v-for="step in displaySteps" :key="step.step_id" class="step-item">
-            <div class="flex items-center gap-3 rounded-xl px-3 py-2.5 transition" :class="step.report ? 'cursor-pointer hover:bg-paper' : ''" @click="step.report && (selectedStep = step.report)">
+            <component
+              :is="step.report ? 'button' : 'div'"
+              :type="step.report ? 'button' : undefined"
+              class="step-row group w-full text-left"
+              :class="step.report ? 'cursor-pointer hover:bg-paper focus-visible:outline-2 focus-visible:outline-ink' : ''"
+              @click="step.report && (selectedStep = step.report)"
+            >
               <span class="step-no" :class="`is-${step.status}`">
                 <LoaderCircle v-if="step.status === 'running' || step.status === 'repairing'" class="size-3.5 animate-spin" />
                 <Check v-else-if="step.status === 'success' || step.status === 'repaired'" class="size-3.5" />
@@ -1202,45 +1178,42 @@ async function loadTablePage(offset: number, limit: number) {
                 <X v-else-if="step.status === 'failed'" class="size-3.5" />
                 <template v-else>{{ step.step_id }}</template>
               </span>
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="truncate text-sm font-semibold text-ink">{{ step.name }}</span>
-                  <span v-if="step.formula || step.kind" class="rounded-md bg-paper px-1.5 py-0.5 text-[11px] font-medium text-mute">
-                    {{ recipeToolLabel({ kind: step.kind, formula: step.formula, formula_kind: step.formula_kind }) }}
-                  </span>
-                </div>
-                <p v-if="step.description" class="mt-0.5 truncate text-xs text-mute">{{ step.description }}</p>
+              <div class="flex min-w-0 flex-1 items-center gap-2">
+                <span class="truncate text-sm font-medium text-ink" :title="step.name">{{ step.name }}</span>
+                <span v-if="step.formula || step.kind" class="tag shrink-0">
+                  {{ recipeToolLabel({ kind: step.kind, formula: step.formula, formula_kind: step.formula_kind }) }}
+                </span>
               </div>
               <div class="flex shrink-0 items-center gap-3 text-xs tabular-nums">
-                <span v-if="step.rows_out !== undefined && step.status !== 'pending'" class="hidden text-mute sm:inline">{{ step.rows_out.toLocaleString() }} 行</span>
+                <span v-if="step.rows_out !== undefined && step.status !== 'pending'" class="hidden text-faint sm:inline">{{ step.rows_out.toLocaleString() }} 行</span>
                 <span v-if="stepLiveDuration(step)" class="font-mono text-mute">{{ stepLiveDuration(step) }}</span>
-                <span class="step-status" :class="`is-${step.status}`">{{ STEP_STATUS_TEXT[step.status] ?? step.status }}</span>
-                <ChevronRight v-if="step.report" class="size-4 text-faint" />
+                <span v-if="step.status !== 'success'" class="step-status" :class="`is-${step.status}`">{{ STEP_STATUS_TEXT[step.status] ?? step.status }}</span>
+                <ChevronRight v-if="step.report" class="size-4 text-faint transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink" />
               </div>
-            </div>
+            </component>
 
             <!-- 节点内联错误 / 修复记录 / 警告 -->
             <div v-if="step.error || step.warnings?.length || step.attempts?.length || step.repairs?.length" class="mb-2 ml-11 mr-3 space-y-1.5">
-              <div v-if="step.error" class="flex items-start gap-1.5 rounded-lg bg-error/5 px-3 py-2 text-xs leading-5 text-error">
+              <div v-if="step.error" class="flex items-start gap-1.5 rounded-xl bg-error/5 px-3 py-2 text-xs leading-5 text-error">
                 <CircleX class="mt-0.5 size-3.5 shrink-0" /><span class="whitespace-pre-wrap">{{ step.error }}</span>
               </div>
-              <div v-for="(w, i) in step.warnings ?? []" :key="`w${i}`" class="flex items-start gap-1.5 rounded-lg bg-[#fffaf0] px-3 py-1.5 text-xs leading-5 text-[#8a5a00]">
+              <div v-for="(w, i) in step.warnings ?? []" :key="`w${i}`" class="flex items-start gap-1.5 rounded-xl bg-[#fffaf0] px-3 py-1.5 text-xs leading-5 text-[#8a5a00]">
                 <TriangleAlert class="mt-0.5 size-3.5 shrink-0" /><span>{{ w }}</span>
               </div>
-              <div v-if="step.attempts?.length || step.repairs?.length" class="rounded-lg border border-line/80 bg-paper/60 px-3 py-2 text-xs">
+              <div v-if="step.attempts?.length || step.repairs?.length" class="rounded-xl border border-line/80 bg-paper/60 px-3 py-2 text-xs">
                 <div class="mb-1 flex items-center gap-1.5 font-medium text-[#6265dc]">
-                  <Wrench class="size-3.5" />AI 自动修复记录（{{ step.attempts?.length || step.repairs?.length }} 次）
+                  <Wrench class="size-3.5" />自动修复（{{ step.attempts?.length || step.repairs?.length }} 次）
                 </div>
                 <ul class="space-y-1 text-mute">
                   <template v-if="step.attempts?.length">
                     <li v-for="(a, i) in step.attempts" :key="`a${i}`">
-                      <span class="text-error">第 {{ a.attempt }} 次报错：{{ a.error }}</span>
+                      <span class="text-error">第 {{ a.attempt }} 次：{{ a.error }}</span>
                       <span v-if="a.explanation" class="block text-ink/80">{{ a.explanation }}</span>
                     </li>
                   </template>
                   <template v-else>
                     <li v-for="(r, i) in step.repairs" :key="`r${i}`">
-                      第 {{ r.attempt }} 次：{{ r.status === 'gave_up' ? '放弃修复' : r.status === 'retry' ? (r.explanation || '重新执行') : '调用模型修复中…' }}
+                      第 {{ r.attempt }} 次：{{ r.status === 'gave_up' ? '已停止重试' : r.status === 'retry' ? (r.explanation || '重新执行') : '修复中…' }}
                     </li>
                   </template>
                 </ul>
@@ -1248,70 +1221,67 @@ async function loadTablePage(offset: number, limit: number) {
             </div>
           </li>
         </ol>
-        <p v-else class="rounded-2xl border border-dashed border-line py-12 text-center text-sm text-faint">
-          {{ isRunning ? '正在等待节点启动…' : '本次运行没有记录步骤明细' }}
+        <p v-else class="card-soft py-12 text-center text-sm text-faint">
+          {{ isRunning ? '等待节点启动…' : '暂无节点记录' }}
         </p>
 
-        <!-- 中间工作区表（结束后可直接翻页查看） -->
-        <section v-if="tables.length" class="pt-2">
+        <!-- 中间工作区表 -->
+        <section v-if="tables.length">
           <h2 class="sec-title">中间数据表<small>{{ tables.length }}</small></h2>
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <div class="card-soft grid grid-cols-1 gap-0.5 p-1.5 sm:grid-cols-2">
             <button
               v-for="t in tables"
               :key="t.name"
               type="button"
-              class="flex items-center gap-2.5 rounded-xl border border-line bg-white px-3.5 py-2.5 text-left transition hover:border-ink/25 hover:bg-paper/40"
+              class="group flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-left transition hover:bg-paper focus-visible:outline-2 focus-visible:outline-ink"
               @click="viewingTable = { name: t.name, label: t.label || t.name }"
             >
-              <Table2 class="size-4 shrink-0 text-mute" />
-              <div class="min-w-0 flex-1">
-                <div class="truncate font-mono text-xs font-semibold text-ink">{{ t.name }}</div>
-                <div class="truncate text-[11px] text-faint">{{ t.rows.toLocaleString() }} 行 × {{ t.cols }} 列</div>
-              </div>
-              <Eye class="size-3.5 shrink-0 text-faint" />
+              <Table2 class="size-3.5 shrink-0 text-faint transition-colors group-hover:text-ink" />
+              <span class="min-w-0 flex-1 truncate text-[13.5px] font-medium text-ink" :title="t.name">{{ t.name }}</span>
+              <span class="shrink-0 text-xs tabular-nums text-faint">{{ t.rows.toLocaleString() }} 行 · {{ t.cols }} 列</span>
             </button>
           </div>
         </section>
       </section>
 
-      <!-- 2. 运行日志与时间线 -->
-      <section v-else-if="tab === 'logs'" class="mt-6 space-y-5">
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="flex flex-wrap gap-1">
+      <!-- 2. 运行日志 -->
+      <section v-else-if="tab === 'logs'" class="mt-6 space-y-6">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <div class="inline-flex flex-wrap gap-0.5 rounded-full bg-paper/80 p-1">
             <button
               v-for="f in ([
                 { key: 'all', label: '全部' },
-                { key: 'stages', label: '关键阶段' },
-                { key: 'steps', label: '处理节点' },
-                { key: 'ai', label: 'AI 与脱敏' },
-                { key: 'errors', label: '错误与警告' },
+                { key: 'stages', label: '阶段' },
+                { key: 'steps', label: '节点' },
+                { key: 'ai', label: 'AI' },
+                { key: 'errors', label: '异常' },
               ] as const)"
               :key="f.key"
               type="button"
-              class="rounded-lg px-3 py-1.5 text-xs transition"
-              :class="logFilter === f.key ? 'bg-ink font-medium text-white' : 'bg-paper text-mute hover:text-ink'"
+              class="rounded-full px-3 py-1 text-xs transition"
+              :class="logFilter === f.key ? 'bg-white font-medium text-ink shadow-[0_1px_4px_rgba(34,34,66,0.08)]' : 'text-mute hover:text-ink'"
               @click="logFilter = f.key"
             >
               {{ f.label }}
             </button>
           </div>
-          <label class="ml-auto flex min-w-48 items-center gap-2 rounded-xl border border-line bg-white px-3 py-1.5 focus-within:border-ink/35">
+          <label class="ml-auto flex min-w-44 items-center gap-2 rounded-full border border-line bg-white px-3 py-1.5 focus-within:border-ink/35">
             <Search class="size-3.5 shrink-0 text-faint" />
-            <input v-model="logQuery" type="search" class="min-w-0 flex-1 bg-transparent text-xs outline-none" placeholder="搜索日志或报错…" />
+            <input v-model="logQuery" type="search" class="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-faint" placeholder="筛选日志…" />
           </label>
           <label v-if="isRunning" class="inline-flex cursor-pointer items-center gap-1.5 text-xs text-mute">
             <input v-model="autoScrollLogs" type="checkbox" class="checkbox checkbox-xs" />自动滚动
           </label>
         </div>
 
-        <div ref="logBoxRef" class="max-h-[540px] overflow-y-auto rounded-2xl border border-line bg-white p-2">
+        <div ref="logBoxRef" class="max-h-[540px] overflow-y-auto rounded-2xl border border-line bg-white px-4 py-1.5">
           <ol v-if="filteredTimeline.length" class="divide-y divide-[#f2f1ee]">
-            <li v-for="(entry, idx) in filteredTimeline" :key="idx" class="px-2.5 py-2">
+            <li v-for="(entry, idx) in filteredTimeline" :key="idx" class="py-2.5">
               <div class="flex items-start gap-2.5 text-xs">
-                <span class="w-16 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-faint">
+                <span class="hidden w-14 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-faint sm:inline">
                   {{ entry.ts.slice(11, 19) }}
                 </span>
-                <span class="w-14 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-mute">
+                <span class="w-12 shrink-0 pt-0.5 font-mono text-[11px] tabular-nums text-mute" :title="entry.ts.slice(11, 19)">
                   +{{ (entry.elapsed_ms / 1000).toFixed(1) }}s
                 </span>
                 <span
@@ -1326,7 +1296,7 @@ async function loadTablePage(offset: number, limit: number) {
                   </p>
                   <pre
                     v-if="entry.detail && expandedLogs[idx]"
-                    class="mt-1.5 max-h-64 overflow-auto rounded-lg bg-[#151923] p-2.5 font-mono text-[11px] leading-relaxed text-[#dbe6f6]"
+                    class="mt-2 max-h-64 overflow-auto rounded-xl bg-[#14151a] p-3 font-mono text-[11px] leading-relaxed text-[#e4e6eb]"
                   >{{ JSON.stringify(entry.detail, null, 2) }}</pre>
                 </div>
                 <button
@@ -1343,35 +1313,35 @@ async function loadTablePage(offset: number, limit: number) {
             </li>
           </ol>
           <p v-else class="py-12 text-center text-sm text-faint">
-            {{ allTimeline.length ? '没有匹配的日志条目' : '本次运行未记录详细事件时间线（旧运行记录仅保留步骤摘要）' }}
+            {{ allTimeline.length ? '无匹配日志' : '暂无运行日志' }}
           </p>
         </div>
 
         <!-- 脚本 stdout / stderr 汇总 -->
         <section v-if="stepLogsList.length" class="space-y-3">
-          <h2 class="sec-title">脚本控制台输出<small>{{ stepLogsList.length }}</small></h2>
-          <div v-for="item in stepLogsList" :key="item.step_id" class="overflow-hidden rounded-2xl border border-line bg-[#111319] text-[#dbe6f6]">
-            <div class="flex items-center justify-between border-b border-white/10 px-4 py-2 text-xs">
+          <h2 class="sec-title">脚本输出<small>{{ stepLogsList.length }}</small></h2>
+          <div v-for="item in stepLogsList" :key="item.step_id" class="overflow-hidden rounded-2xl border border-line bg-[#14151a] text-[#e4e6eb]">
+            <div class="flex items-center justify-between border-b border-white/10 px-4 py-2.5 text-xs">
               <span class="font-medium text-white">第 {{ item.step_id }} 步 · {{ item.name }}</span>
               <button
                 type="button"
-                class="text-[11px] text-white/70 hover:text-white"
+                class="text-[11px] text-white/65 transition hover:text-white"
                 @click="copyText([item.stdout, item.stderr].filter(Boolean).join('\n--- stderr ---\n'), `log-${item.step_id}`)"
               >
-                {{ copied === `log-${item.step_id}` ? '已复制' : '复制输出' }}
+                {{ copied === `log-${item.step_id}` ? '已复制' : '复制' }}
               </button>
             </div>
-            <pre v-if="item.stdout" class="max-h-72 overflow-auto whitespace-pre-wrap p-3.5 font-mono text-[11.5px] leading-relaxed">{{ item.stdout }}</pre>
-            <pre v-if="item.stderr" class="max-h-60 overflow-auto whitespace-pre-wrap border-t border-white/10 bg-[#2a1317] p-3.5 font-mono text-[11.5px] leading-relaxed text-[#ffb4b4]">{{ item.stderr }}</pre>
+            <pre v-if="item.stdout" class="max-h-72 overflow-auto whitespace-pre-wrap p-4 font-mono text-[11.5px] leading-relaxed">{{ item.stdout }}</pre>
+            <pre v-if="item.stderr" class="max-h-60 overflow-auto whitespace-pre-wrap border-t border-white/10 bg-[#2a1317] p-4 font-mono text-[11.5px] leading-relaxed text-[#ffb4b4]">{{ item.stderr }}</pre>
           </div>
         </section>
       </section>
 
-      <!-- 3. 输入输出与校验 -->
-      <section v-else class="mt-6 space-y-6">
+      <!-- 3. 文件与校验 -->
+      <section v-else class="mt-6 space-y-8">
         <!-- 输出文件 -->
         <div>
-          <div class="mb-2 flex items-center justify-between gap-2">
+          <div class="mb-2.5 flex items-center justify-between gap-2">
             <h2 class="sec-title !mb-0">输出文件<small v-if="outputFiles.length">{{ outputFiles.length }}</small></h2>
             <button
               v-if="outputFiles.length >= 2 && outputFiles.length <= OUTPUT_FOLDER_THRESHOLD"
@@ -1380,7 +1350,7 @@ async function loadTablePage(offset: number, limit: number) {
               :disabled="downloadingZip"
               @click="downloadAllOutputs"
             >
-              <LoaderCircle v-if="downloadingZip" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载全部 (.zip)
+              <LoaderCircle v-if="downloadingZip" class="size-3.5 animate-spin" /><Download v-else class="size-3.5" />打包下载 (.zip)
             </button>
           </div>
           <OutputFolderCard
@@ -1392,15 +1362,15 @@ async function loadTablePage(offset: number, limit: number) {
           />
           <ul v-else-if="outputFiles.length" class="card-list">
             <li v-for="file in outputFiles" :key="file.id" class="flex items-center gap-3">
-              <FileArchive v-if="isArchiveFile(file)" class="size-4 shrink-0 text-[#1a9c5b]" />
-              <FileSpreadsheet v-else class="size-4 shrink-0 text-[#1a9c5b]" />
-              <button type="button" class="min-w-0 flex-1 truncate text-left text-sm font-semibold text-ink hover:underline" @click="openFilePreview(file.id)">{{ file.name }}</button>
+              <FileArchive v-if="isArchiveFile(file)" class="size-4.5 shrink-0 text-ink" />
+              <FileSpreadsheet v-else class="size-4.5 shrink-0 text-ink" />
+              <button type="button" class="min-w-0 flex-1 truncate text-left text-sm font-semibold text-ink underline-offset-4 hover:underline" @click="openFilePreview(file.id)">{{ file.name }}</button>
               <button v-if="!isArchiveFile(file)" type="button" class="btn-line h-7 gap-1 px-2.5 py-0 text-xs" @click="openFilePreview(file.id)"><Eye class="size-3.5" />查看</button>
               <a :href="fileApi.downloadUrl(file.id)" class="btn-ink h-7 gap-1 px-3 py-0 text-xs"><Download class="size-3.5" />下载</a>
             </li>
           </ul>
-          <p v-else class="rounded-2xl border border-dashed border-line py-8 text-center text-xs text-faint">
-            {{ isRunning ? '运行完成后在这里展示输出文件' : '本次执行未生成结果文件' }}
+          <p v-else class="card-soft py-10 text-center text-sm text-faint">
+            {{ isRunning ? '运行完成后生成' : '无输出文件' }}
           </p>
         </div>
 
@@ -1409,32 +1379,32 @@ async function loadTablePage(offset: number, limit: number) {
           <h2 class="sec-title">输入文件<small>{{ inputInfos.length }}</small></h2>
           <ul class="card-list">
             <li v-for="(item, idx) in inputInfos" :key="`${item.alias}-${idx}`" class="space-y-1">
-              <div class="flex items-center gap-2.5">
-                <Sheet class="size-4 shrink-0 text-mute" />
+              <div class="flex items-center gap-3">
+                <Sheet class="size-4.5 shrink-0 text-mute" />
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-2">
-                    <button v-if="item.fileId" type="button" class="truncate text-sm font-medium text-ink hover:underline" @click="openFilePreview(item.fileId)">{{ item.filename }}</button>
+                    <button v-if="item.fileId" type="button" class="truncate text-sm font-medium text-ink underline-offset-4 hover:underline" @click="openFilePreview(item.fileId)">{{ item.filename }}</button>
                     <span v-else class="truncate text-sm font-medium text-ink">{{ item.filename }}</span>
-                    <span v-if="item.sheet" class="rounded bg-paper px-1.5 py-0.5 text-[11px] text-mute">{{ item.sheet }}</span>
+                    <span v-if="item.sheet" class="tag">{{ item.sheet }}</span>
                   </div>
-                  <div v-if="item.rows !== undefined || Object.keys(item.renames).length" class="mt-0.5 text-xs text-faint">
-                    <span v-if="item.rows !== undefined">{{ item.rows.toLocaleString() }} 行<template v-if="item.cols"> × {{ item.cols }} 列</template></span>
+                  <div v-if="item.rows !== undefined || Object.keys(item.renames).length" class="mt-0.5 text-xs tabular-nums text-faint">
+                    <span v-if="item.rows !== undefined">{{ item.rows.toLocaleString() }} 行<template v-if="item.cols"> · {{ item.cols }} 列</template></span>
                     <span v-if="Object.keys(item.renames).length" class="ml-2">
-                      列名映射：{{ Object.entries(item.renames).map(([k, v]) => `${k}→${v}`).join('、') }}
+                      映射：{{ Object.entries(item.renames).map(([k, v]) => `${k} → ${v}`).join('、') }}
                     </span>
                   </div>
                 </div>
-                <span v-if="item.fileId" class="flex shrink-0 items-center">
+                <span v-if="item.fileId" class="flex shrink-0 items-center gap-0.5">
                   <button type="button" class="icon-btn size-7" title="查看" @click="openFilePreview(item.fileId)"><Eye class="size-3.5" /></button>
                   <a :href="fileApi.downloadUrl(item.fileId)" class="icon-btn size-7" title="下载"><Download class="size-3.5" /></a>
                 </span>
               </div>
-              <p v-for="(w, wi) in item.warnings" :key="wi" class="pl-6 text-xs text-[#8a5a00]">{{ w }}</p>
+              <p v-for="(w, wi) in item.warnings" :key="wi" class="pl-7 text-xs text-[#8a5a00]">{{ w }}</p>
             </li>
           </ul>
         </div>
 
-        <!-- 全部校验规则 -->
+        <!-- 校验规则 -->
         <div v-if="checks.length">
           <h2 class="sec-title">结果校验<small>{{ checks.length }}</small></h2>
           <ul class="card-list">
@@ -1443,10 +1413,13 @@ async function loadTablePage(offset: number, limit: number) {
               <TriangleAlert v-else-if="check.status === 'warn'" class="mt-0.5 size-4 shrink-0 text-[#b7770c]" />
               <CircleAlert v-else class="mt-0.5 size-4 shrink-0 text-error" />
               <div class="min-w-0 flex-1">
-                <div class="font-medium text-ink">{{ check.description || check.rule_id }}</div>
+                <div class="text-[13.5px] font-medium text-ink">{{ check.description || check.rule_id }}</div>
                 <p v-if="check.message" class="mt-0.5 text-mute">{{ check.message }}</p>
               </div>
-              <span class="shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium" :class="check.status === 'pass' ? 'bg-success/10 text-success' : check.status === 'warn' ? 'bg-warning/15 text-[#8a5a00]' : 'bg-error/10 text-error'">
+              <span
+                class="shrink-0 text-xs font-medium"
+                :class="check.status === 'pass' ? 'text-faint' : check.status === 'warn' ? 'text-[#8a5a00]' : 'text-error'"
+              >
                 {{ check.status === 'pass' ? '通过' : check.status === 'warn' ? '提示' : '未通过' }}
               </span>
             </li>
@@ -1485,62 +1458,159 @@ async function loadTablePage(offset: number, limit: number) {
 </template>
 
 <style scoped>
-.banner-running { border-color: var(--color-line); background: var(--color-paper); }
-.banner-success { border-color: #cdecd9; background: #f3fbf6; }
-.banner-warning { border-color: #f3ddb2; background: #fffaf0; }
-.banner-error { border-color: #f7cfcf; background: #fef5f5; }
+/* 核心指标网格：单层白卡 + 细线分隔（与统计页保持同一视觉节奏） */
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (min-width: 640px) {
+  .metric-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
 
-.status-circle {
-  display: inline-flex;
-  width: 38px;
-  height: 38px;
-  flex: none;
+.metric-cell {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 16px 20px;
+  text-align: left;
+  border-top: 1px solid #f2f1ee;
+  border-left: 1px solid #f2f1ee;
+}
+.metric-cell:nth-child(-n + 2) {
+  border-top: 0;
+}
+.metric-cell:nth-child(odd) {
+  border-left: 0;
+}
+@media (min-width: 640px) {
+  .metric-cell {
+    border-top: 0;
+    border-left: 1px solid #f2f1ee;
+  }
+  .metric-cell:first-child {
+    border-left: 0;
+  }
+}
+.metric-cell.is-clickable {
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+.metric-cell.is-clickable:hover {
+  background: color-mix(in srgb, var(--color-paper) 55%, #fff);
+}
+.metric-cell.is-clickable:focus-visible {
+  outline: 2px solid var(--color-ink);
+  outline-offset: -2px;
+}
+
+.metric-label {
+  color: var(--color-mute);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.metric-num {
+  display: flex;
+  min-height: 28px;
+  align-items: baseline;
+  gap: 3px;
+  margin-top: 8px;
+  color: var(--color-ink);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.metric-sub {
+  color: var(--color-faint);
+  font-size: 13px;
+  font-weight: 400;
+}
+.metric-text {
+  display: flex;
+  min-height: 28px;
   align-items: center;
-  justify-content: center;
-  border-radius: 9999px;
+  margin-top: 8px;
+  color: var(--color-ink);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
 }
-.status-circle.is-running { border: 1px solid var(--color-line); background: #fff; color: var(--color-ink); }
-.status-circle.is-success { background: #22b573; color: #fff; }
-.status-circle.is-warning { background: #f2a21b; color: #fff; }
-.status-circle.is-error { background: var(--color-error); color: #fff; }
-
-.kpi-card {
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.9);
-  padding: 10px 12px;
-  box-shadow: inset 0 0 0 1px rgba(20, 20, 28, 0.06);
+.metric-note {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.4;
 }
-.kpi-card dt { color: var(--color-mute); font-size: 11.5px; }
-.kpi-card dd { color: var(--color-ink); font-size: 14px; font-weight: 600; }
-
-.kpi-dot { width: 8px; height: 8px; flex: none; border-radius: 9999px; }
-.kpi-dot.is-success { background: #22b573; }
-.kpi-dot.is-warn { background: #f2a21b; }
-.kpi-dot.is-info { background: #6265dc; }
 
 .sec-title {
   display: flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 8px;
   margin: 0 2px 10px;
   color: var(--color-ink);
-  font-size: 14.5px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
 }
-.sec-title small { color: var(--color-faint); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.sec-title small {
+  color: var(--color-faint);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
 
 .card-list {
   margin: 0;
   border: 1px solid var(--color-line);
   border-radius: 16px;
   background: #fff;
-  padding: 4px 16px;
+  padding: 4px 18px;
   list-style: none;
 }
-.card-list > li { padding: 11px 0; }
-.card-list > li + li { border-top: 1px solid #f2f1ee; }
+.card-list > li {
+  padding: 12px 0;
+}
+.card-list > li + li {
+  border-top: 1px solid #f2f1ee;
+}
 
-.step-item + .step-item { border-top: 1px solid #f2f1ee; }
+/* 节点列表：与运行记录 / 版本历史保持同一套 6px 内边距 + 悬停去分割线质感 */
+.step-card {
+  margin: 0;
+  border: 1px solid var(--color-line);
+  border-radius: 16px;
+  background: #fff;
+  padding: 6px;
+  list-style: none;
+}
+.step-item {
+  position: relative;
+}
+.step-item + .step-item::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 12px;
+  right: 12px;
+  border-top: 1px solid #f2f1ee;
+  transition: border-color 0.15s;
+}
+.step-item:hover::before,
+.step-item:hover + .step-item::before {
+  border-color: transparent;
+}
+.step-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-radius: 12px;
+  padding: 11px 12px;
+  transition: background-color 0.15s;
+}
+
 .step-no {
   display: inline-flex;
   width: 24px;
@@ -1555,14 +1625,41 @@ async function loadTablePage(offset: number, limit: number) {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.step-no.is-running, .step-no.is-repairing { background: color-mix(in srgb, var(--color-info) 12%, transparent); color: var(--color-info); }
-.step-no.is-success, .step-no.is-repaired { background: color-mix(in srgb, var(--color-success) 14%, transparent); color: var(--color-success); }
-.step-no.is-warning { background: color-mix(in srgb, var(--color-warning) 18%, transparent); color: #8a5a00; }
-.step-no.is-failed { background: color-mix(in srgb, var(--color-error) 12%, transparent); color: var(--color-error); }
+.step-no.is-running,
+.step-no.is-repairing {
+  background: color-mix(in srgb, var(--color-info) 12%, transparent);
+  color: var(--color-info);
+}
+.step-no.is-success,
+.step-no.is-repaired {
+  background: color-mix(in srgb, var(--color-success) 13%, transparent);
+  color: var(--color-success);
+}
+.step-no.is-warning {
+  background: color-mix(in srgb, var(--color-warning) 18%, transparent);
+  color: #8a5a00;
+}
+.step-no.is-failed {
+  background: color-mix(in srgb, var(--color-error) 12%, transparent);
+  color: var(--color-error);
+}
 
-.step-status { font-size: 12px; font-weight: 500; color: var(--color-faint); }
-.step-status.is-running, .step-status.is-repairing { color: var(--color-info); }
-.step-status.is-success, .step-status.is-repaired { color: var(--color-success); }
-.step-status.is-warning { color: #8a5a00; }
-.step-status.is-failed { color: var(--color-error); }
+.step-status {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-faint);
+}
+.step-status.is-running,
+.step-status.is-repairing {
+  color: var(--color-info);
+}
+.step-status.is-repaired {
+  color: #6265dc;
+}
+.step-status.is-warning {
+  color: #8a5a00;
+}
+.step-status.is-failed {
+  color: var(--color-error);
+}
 </style>

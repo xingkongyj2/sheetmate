@@ -1,5 +1,5 @@
 # 本地配置与数据（API Key、数据库、上传和输出的文件都在这里，不要提交）
-.env
+deploy/k8s/secret.yaml
 backend/data/
 backend/.venv/
 **/__pycache__/

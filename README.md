@@ -51,7 +51,7 @@ start.bat
 
 不配置模型也能看效果：首次启动会写入一个示例客户「顺达物流（示例）」，里面有原始文件、人工结果样例、一个已验证的月结账单流程、字段映射和业务规则；客户页的「用新文件执行」不需要 AI。
 
-环境要求：Python 3.10+，macOS / Linux 还需提供 `lsof`；Node.js 20+ 仅在缺少已编译前端静态文件、需要本地编译前端时使用。Python 依赖统一维护在 `backend/requirements.txt`；启动脚本每次自动安装。需要手动安装时，Windows 用户在 `backend` 目录使用 PowerShell 执行：
+环境要求：Python 3.10+，macOS / Linux 还需提供 `lsof`（**Linux 上运行 Python 脚本节点还必须安装 `bubblewrap`，否则会提示缺少脚本隔离设施**，详见下方「生产与云原生部署」）；Node.js 20+ 仅在缺少已编译前端静态文件、需要本地编译前端时使用。Python 依赖统一维护在 `backend/requirements.txt`；启动脚本每次自动安装。需要手动安装时，Windows 用户在 `backend` 目录使用 PowerShell 执行：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -264,14 +264,70 @@ Python 源码独立保存在 `data/scripts/scr_<UUID>.py`，每个脚本版本�
 
 ---
 
+## 生产与云原生部署（MySQL / OSS / Linux / Docker / K8s）
+
+SheetMate 默认支持开箱即用的本地单机模式（SQLite + 本地磁盘），同时支持切换为 **MySQL 8.0+ 与 S3 兼容对象存储（OSS）**，用于 Linux 服务器、Docker 或 Kubernetes（K8s）部署。
+
+### 1. 外部数据库（MySQL 8）与对象存储（OSS）
+
+- **MySQL 8.0+**：在 `.env` 或容器环境变量中配置 `DATABASE_URL`（或分项 `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`）。
+  - 首次启动会自动建表；当 `DB_AUTO_CREATE=1`（默认）且账号具备 `CREATE` 权限时，目标库不存在也会自动创建（使用 `utf8mb4`）。若公司 DBA 已预先建好库，直接启动即可，不会重复建库。
+- **S3 兼容 OSS（缤纷云 S4、顺丰云 OSS、阿里云 OSS、腾讯云 COS、华为云 OBS、MinIO）**：
+  - 设置 `STORAGE_BACKEND=s3` 并配置 `OSS_ENDPOINT`、`OSS_REGION`、`OSS_BUCKET`、`OSS_PREFIX`、`OSS_ACCESS_KEY_ID`、`OSS_SECRET_ACCESS_KEY`（完整兼容参数如 `OSS_ADDRESSING_STYLE=path|virtual`、`OSS_SIGNATURE_VERSION=s3v4|s3`、`OSS_VERIFY_SSL`、`OSS_REQUEST_CHECKSUM=when_required` 见 `.env.example`）。
+  - 启用后，所有上传文件、输出文件、脱敏副本与 Python 脚本**直接读写 OSS，不再落盘到项目本地 `uploads/`、`outputs/`、`scripts/` 目录**（仅在系统临时目录维护可自动淘汰的只读缓存，上限由 `OSS_CACHE_MAX_MB` 控制）。
+  - 跨环境迁移已有客户流程：可在页面导出「完整流程包（`.zip`）」到目标环境导入，或直接迁移数据库与 OSS 前缀。
+
+### 2. Linux 宿主机部署注意事项
+
+- **必须安装 `bubblewrap`**：Linux 上执行 Python 脚本步骤默认使用 `bwrap --unshare-all` 隔离文件与网络，**如果系统未安装 `bubblewrap`，执行脚本节点会直接报错 `当前系统没有可用的脚本隔离设施（macOS sandbox-exec 或 Linux bubblewrap），未执行脚本`**。
+  ```bash
+  # Ubuntu / Debian
+  sudo apt-get update && sudo apt-get install -y bubblewrap
+  ```
+- **Nginx 反向代理（参考 `deploy/nginx.conf`）**：
+  - 对话回复和流程运行进度走 SSE 长连接，Nginx **必须关闭缓冲**（`proxy_buffering off;`、`proxy_request_buffering off;`），并调大超时（`proxy_read_timeout 3600s;`）与上传上限（`client_max_body_size 100M;`）。
+- **低内存机器（如 4 核 4G）建议**：
+  - 增加 4GB Swap 作为兜底，并将本机 MySQL 的 `innodb_buffer_pool_size` 设为 `256M~512M`；
+  - 前端请在本地提前 `npm run build` 生成 `frontend/dist` 后上传，避免在 4G 服务器上现编译前端耗尽内存；
+  - 不要在 4G 机器上开启本机 Ollama 脱敏模型。
+
+### 3. Docker 与 Kubernetes（K8s）部署说明
+
+项目已提供多阶段构建的 `Dockerfile`（内置前端构建、`backend/.venv` 与 `bubblewrap`）、`deploy/k8s/deployment.yaml` 和 `deploy/k8s/secret.example.yaml`。
+
+```bash
+# 构建镜像
+docker build -t your-registry/sheetmate:latest .
+
+# K8s 部署（先复制 secret.example.yaml 为 secret.yaml 并填入真实数据库/OSS 凭据）
+kubectl apply -f deploy/k8s/secret.yaml
+kubectl apply -f deploy/k8s/deployment.yaml
+```
+
+**K8s 部署必须注意以下 4 点**：
+
+1. **脚本沙箱与 `SCRIPT_SANDBOX_MODE`（重要）**：
+   - 默认值 `SCRIPT_SANDBOX_MODE=auto` 在 Linux 下强制调用 `bwrap --unshare-all`。在多数企业/公有云 K8s 集群中，**标准非特权 Pod 默认禁止在容器内再次创建 Linux Namespace（`unshare` / userns）**，即使镜像里装了 `bubblewrap`，运行时仍会报 `Operation not permitted`。
+   - **推荐配置（严禁特权 Pod 的 K8s，如顺丰云 K8s / PSS Restricted）**：在环境变量中显式设置 **`SCRIPT_SANDBOX_MODE=container`**（`deploy/k8s/deployment.yaml` 已默认配置）。该模式会跳过容器内的 `bwrap` 套娃，仍保留独立子进程、临时目录隔离、剥离宿主环境变量（不向脚本暴露数据库/OSS/模型密钥）、CPU/内存/文件数 `RLIMIT` 限制、输出校验以及尽力启用 `seccomp` 禁止派生子进程；文件系统、网络与权限边界由 K8s Pod 的 `runAsNonRoot`、`allowPrivilegeEscalation: false`、`capabilities.drop: ["ALL"]` 与 `NetworkPolicy` 承担。
+   - **如需容器内继续套用 `bwrap`**：保持 `SCRIPT_SANDBOX_MODE=bwrap`（或 `auto`），并由运维在 Pod `securityContext` 放开所需的 userns / `unshare` 权限。
+   - 健康检查接口 `GET /api/health` 会返回当前生效的 `db_dialect`、`storage_backend`、`storage_remote` 和 `script_sandbox_mode`，便于上线核验。
+2. **当前必须单副本部署（`replicas: 1`）**：
+   - 实时任务状态、SSE 事件流（`JobManager`）与运行中工作区目前保存在单进程内存中。**请勿直接设置 `replicas > 1` 或开启 `uvicorn --workers > 1`**，否则前端订阅 SSE 进度与查询运行实时状态会被负载均衡到无状态的另一个 Pod。升级策略请使用 `Recreate`（清单已配置）。
+3. **数据卷挂载（`/app/backend/data`）**：
+   - 切换 MySQL + OSS 后，业务数据与文件原件已全部脱离容器本地磁盘；但 `/app/backend/data` 仍用于保存「设置」页写入的模型配置 `settings.json`、`secret.key`、DuckDB 临时运行工作区与日志。建议为 `/app/backend/data` 挂载一块小容量 PVC（如 10Gi），避免 Pod 重建后需重新填写模型 API Key；`/tmp` 建议挂载 `emptyDir`（如 4Gi）供脚本临时目录使用。
+4. **Ingress / 网关配置**：
+   - 与宿主机 Nginx 一致，需关闭代理缓冲并调大上传与读写超时（`deploy/k8s/deployment.yaml` 已附 Nginx Ingress 注解）。
+
+---
+
 ## 安全与数据
 
-- 所有数据（SQLite、上传文件、输出文件、DuckDB 工作区）都在 `backend/data/`，唯一的外部连接是你配置的模型接口。
+- 默认单机模式的数据（SQLite、上传文件、输出文件、DuckDB 工作区）都在 `backend/data/`；启用 MySQL + OSS 后，元数据存入外部 MySQL、文件原件与脚本存入 OSS，本地 `backend/data/` 仅保留 `settings.json`、`secret.key`、DuckDB 工作区和日志。
 - 源文件只读。继续修正、补充或重新生成同一结果时，新结果成功生成并确认交付后更新当前结果列表；旧版本留在执行记录中供追溯。明确另做一份、保留版本或处理不同任务/批次时新增文件，失败或停止时保留原结果。
 - 客户和会话通过独立引用共用同一份文件原件及文件 ID。删除会话后客户文件保留；从客户移除文件或删除客户后，现存会话仍可下载、加载和继续处理这些文件，新会话不再继承已移除的客户文件。会话改绑客户时，新旧客户分别保留引用。解除最后一个引用后才回收原件。启动时自动创建客户/会话文件引用表，兼容已有文件记录；旧版本已物理删除的原件需重新上传。
 - 上传、独立生成结果或绑定客户时，同一可见范围内的重名文件会在扩展名前依次加上 `（1）`、`（2）`，例如 `账单（1）.xlsx`；更新同一结果后旧版本不再占用当前名称，避免反复修订累积编号。独立客户可以使用相同文件名。文件 ID 和脚本内部文件引用不随展示名变化。
 - DuckDB 连接一打开就关闭外部访问并锁定配置：SQL 读不了本机文件、连不了网、装不了扩展；用户和 AI 写的 SQL 只允许单条 SELECT；列名表名一律转义。
-- Python 脚本固定由 `backend/.venv` 的解释器在独立子进程与临时目录执行，只传入选定的表和工作簿副本，运行环境不继承 API Key 等宿主凭据。macOS 使用 `sandbox-exec`、Linux 使用 `bwrap` 限制文件访问和网络，隔离设施不可用时返回明确错误；Windows 使用普通子进程，不提供操作系统级文件或网络隔离。各平台均保留执行超时、取消和结果大小限制，Windows 停止时通过 `taskkill` 结束进程树。正常完成、失败或停止后清理临时文件，只有显式列入 `deliver_files` 且通过输出检查的正式文件进入下载列表，临时测试文件不会登记为用户文件；脚本返回的内部数据表单独保存为运行快照，供执行明细排查。
+- Python 脚本固定由 `backend/.venv` 的解释器在独立子进程与临时目录执行，只传入选定的表和工作簿副本，运行环境不继承 API Key、数据库密码或 OSS 密钥等宿主凭据。默认模式（`SCRIPT_SANDBOX_MODE=auto`）下，macOS 使用 `sandbox-exec`、Linux 使用 `bwrap + seccomp` 限制文件访问、网络与派生进程，隔离设施不可用时拒绝执行并返回明确错误；在禁止嵌套 `unshare` 的受限 Docker / K8s 容器中可显式配置 `SCRIPT_SANDBOX_MODE=container`（详见上方部署章节）；Windows 使用普通子进程，不提供操作系统级文件或网络隔离。各平台均保留执行超时、取消和结果大小限制，Windows 停止时通过 `taskkill` 结束进程树。正常完成、失败或停止后清理临时文件，只有显式列入 `deliver_files` 且通过输出检查的正式文件进入下载列表，临时测试文件不会登记为用户文件；脚本返回的内部数据表单独保存为运行快照，供执行明细排查。
 - 登录令牌是签名的 httpOnly Cookie；成员只能看到自己创建或被分配的客户，管理员能看到全部。
 - AI 回复过程中切换页面或刷新，回到会话会补齐已生成的回复和执行进度，并继续实时接收后续内容；网络中断后会自动重连。
 - API Key 按服务商分别保存在 `backend/data/settings.json`（本机明文），页面默认隐藏，可点击眼睛图标查看。
@@ -321,4 +377,4 @@ cd backend
   旧版 `.xls` 上传后的表格读取和 Python 脚本输入统一经过 `.xlsx` 工作副本转换，保留值及其类型、日期制、合并单元格、列宽行高、隐藏状态、字体和单元格内富文本、填充、边框、对齐、数字格式、冻结窗格、批注和超链接。公式只保留缓存的计算结果；条件格式、数据验证、图表、图片、宏不转换，相关限制会随脚本结果说明。脚本通过 `files` 获得转换后的 `.xlsx` 路径，结果保存为 `.xlsx`；需要继续保留单元格内不同字体的富文本时，脚本应使用 `openpyxl.load_workbook(..., rich_text=True)`。
   保存为 Recipe 的文件绑定脚本步骤也支持 `.xls` 输入和重复运行；这不代表所有沿用原模板输出的 Recipe 都支持 `.xls`，这类流程仍应先将原件另存为 `.xlsx`。CSV 没有工作簿格式，可生成普通结果表。上传原件不会被覆盖，转换失败不替换已有目标文件；分析副本可去格式化但不用于替代修改交付。程序异常退出或进程被强制终止不在正常临时文件清理保证范围内。
 - 读取 Excel 同时检查公式与缓存：无缓存、Excel 错误和读取截断会记录质量风险并阻止把不可靠值作为完整统计依据；当前没有内置 Excel 公式重算服务。
-- 单机本地部署设计（SQLite + 进程内后台任务），多人大并发时需要换 PostgreSQL 和任务队列，接口不用变。
+- 已支持外置 MySQL 8 与 S3 兼容 OSS，但实时任务队列（SSE `JobManager`）与运行中工作区仍在单进程内存中，K8s 部署当前需保持单副本（`replicas: 1`）；后续支持多副本高并发需引入 Redis 承载任务状态与事件流。

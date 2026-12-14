@@ -4,7 +4,7 @@
  * 每个输入一个位置，默认是录制时的样例文件，也可以换成已有文件或上传新文件，选好直接执行。
  * 批量：流程只有一个输入时，可以一次上传多个文件，每个文件单独执行一次；有多个输入的流程一次只执行一组文件。
  * 客户页发起的执行，临时上传的输入和每次的结果都只记在各次执行里，不进文件页。
- * 正常情况下不调用 AI；出错时可选让 AI 自动修复。
+ * 正常情况下纯本地执行；出错时自动调用 AI 修复并在通过后保存为新版本。
  */
 import { Check, ChevronDown, ChevronRight, CircleX, Download, Eye, Files, FileSpreadsheet, Sheet, LoaderCircle, Play, RotateCcw, Square, SquareArrowOutUpRight, TriangleAlert, Upload, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
@@ -67,7 +67,6 @@ const sampleOf = (input: RunInput) => sampleFile(props.recipe.recipe, input, poo
 const stage = ref<'pick' | 'run'>('pick')
 const uploading = ref<{ alias: string; done: number; total: number; batch: boolean } | null>(null)
 const canUpload = computed(() => !!(props.customerId || props.conversationId))
-const allowRepair = ref(true)  // 出错时允许 AI 局部修复；可按需关闭以严格按录制脚本执行
 const items = ref<RunItem[]>([])
 const running = ref(false)
 const stopping = ref(false)
@@ -216,7 +215,7 @@ async function execute(indices: number[]) {
       item.files = []
       const fileIds = [...new Set(Object.values(item.mapping).map((key) => key.split('::')[0]))]
       const handle = recipeApi.run(props.recipe.recipe_id, {
-        file_ids: fileIds, inputs: item.mapping, allow_repair: allowRepair.value, save_recipe: allowRepair.value,
+        file_ids: fileIds, inputs: item.mapping, allow_repair: true, save_recipe: true,
         scoped: true, label: items.value.length > 1 ? item.label || undefined : undefined,
       }, (e) => {
         if (e.type.startsWith('recipe_') || e.type === 'run_created' || e.type === 'run_stage') applyRecipeEvent(item.progress, e)
@@ -405,7 +404,9 @@ const singleBanner = computed<{ tone: BannerTone; title: string; desc: string }>
   const summaryParts = [
     totalSteps ? `${totalSteps} 个节点全部完成` : '',
     outputFiles.value.length ? `已生成 ${outputFiles.value.length} 个结果文件` : '',
-    progress.value.saved ? '修复已覆盖更新原流程' : '',
+    progress.value.saved
+      ? (progress.value.saved.version ? `自动修复已保存为新版本 v${progress.value.saved.version}` : '自动修复已保存为新版本')
+      : '',
   ].filter(Boolean)
   if (progress.value.runStatus === 'warning' || validationIssues.value.length) {
     return {
@@ -604,6 +605,14 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
         </template>
 
         <div
+          v-if="progress.saved?.versionNote"
+          class="mt-3 rounded-xl border border-line bg-white/90 px-3.5 py-2.5 text-xs leading-5 text-mute"
+        >
+          <div class="font-semibold text-ink">已保存新版本 v{{ progress.saved.version }}</div>
+          <p class="mt-0.5 whitespace-pre-wrap break-words">{{ progress.saved.versionNote }}</p>
+        </div>
+
+        <div
           v-if="bannerError"
           class="mt-3 whitespace-pre-wrap rounded-xl border border-error/15 bg-white/90 px-3.5 py-2.5 text-[13px] leading-6 text-error"
           role="alert"
@@ -683,6 +692,14 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
           <span class="rounded-md bg-paper px-2 py-0.5 font-medium tabular-nums text-ink">第 {{ batchInfo.index }}/{{ batchInfo.total }} 次</span>
           <span class="min-w-0 flex-1 truncate">{{ batchInfo.filename }}</span>
         </div>
+        <div
+          v-if="progress.saved?.versionNote"
+          class="mt-3 rounded-xl border border-line bg-white/90 px-3.5 py-2.5 text-xs leading-5 text-mute"
+        >
+          <div class="font-semibold text-ink">已保存新版本 v{{ progress.saved.version }}</div>
+          <p class="mt-0.5 whitespace-pre-wrap break-words">{{ progress.saved.versionNote }}</p>
+        </div>
+
         <div
           v-if="bannerError"
           class="whitespace-pre-wrap rounded-xl border border-error/15 bg-error/5 px-3.5 py-2.5 text-[13px] leading-6 text-error"
@@ -799,16 +816,7 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
 
     <template #footer>
       <template v-if="stage === 'pick'">
-        <div class="mr-auto flex flex-wrap items-center gap-3">
-          <button v-if="multi && pendingSamples.length > 1" type="button" class="btn-text px-1 text-xs" @click="useAllSamples">全部使用样例</button>
-          <label
-            class="inline-flex cursor-pointer select-none items-center gap-1.5 text-xs text-mute hover:text-ink"
-            title="开启后：正常纯本地直接跑录制脚本，报错时由 AI 局部修复；校验通过后直接覆盖原流程/脚本（不新增版本），下次重跑直接复用。关闭后：报错立刻停止。"
-          >
-            <input v-model="allowRepair" type="checkbox" class="size-3.5 accent-ink" />
-            <span>出错时 AI 修复并覆盖原流程</span>
-          </label>
-        </div>
+        <button v-if="multi && pendingSamples.length > 1" type="button" class="btn-text mr-auto px-1 text-xs" @click="useAllSamples">全部使用样例</button>
         <button class="btn-line" @click="emit('close')">取消</button>
         <button class="btn-ink" :disabled="!ready || uploading !== null" @click="run"><Play class="size-4" />{{ total > 1 ? `执行 ${total} 次` : '开始执行' }}</button>
       </template>

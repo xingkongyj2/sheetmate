@@ -29,7 +29,18 @@ const tabs = computed(() => [
 ])
 
 const savedAt = computed(() => props.item.created_at.slice(0, 16).replace('T', ' '))
-const source = computed(() => (props.item.created_by === 'human' ? '人工修改' : props.item.version <= 1 ? 'AI 生成' : 'AI 修订'))
+const source = computed(() => (
+  props.item.created_by === 'human'
+    ? '人工修改'
+    : props.item.version <= 1
+      ? 'AI 生成'
+      : props.item.note?.includes('自动修复')
+        ? 'AI 自动修复'
+        : 'AI 修订'
+))
+const noteLines = computed(() => (props.item.note || '').split('\n').map((line) => line.trim()).filter(Boolean))
+const noteTitle = computed(() => noteLines.value[0] ?? '')
+const noteDetails = computed(() => noteLines.value.slice(1).join('\n'))
 const requirement = computed(() => {
   const value = recipe.value?.metadata?.requirement
   return typeof value === 'string' ? value.trim() : ''
@@ -70,7 +81,8 @@ onMounted(async () => {
 
     <!-- 这个版本是怎么来的 -->
     <div class="rounded-2xl bg-paper px-5 py-4">
-      <p class="break-words text-[15px] font-semibold leading-relaxed text-ink">{{ item.note || '没有填写修改说明' }}</p>
+      <p class="break-words text-[15px] font-semibold leading-relaxed text-ink">{{ noteTitle || '没有填写修改说明' }}</p>
+      <p v-if="noteDetails" class="mt-1.5 whitespace-pre-wrap break-words text-[13px] leading-6 text-[#4a4a58]">{{ noteDetails }}</p>
       <div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-mute">
         <span v-if="source !== item.note">{{ source }}</span>
         <span class="tabular-nums">{{ savedAt }}</span>

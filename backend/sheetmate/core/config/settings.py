@@ -102,6 +102,9 @@ class Settings:
     # OOXML 结构编辑：auto=原件含 openpyxl 会丢失的对象时启用；always=可行时一律启用；off=关闭
     ooxml_edit: str = "auto"
 
+    # ---- 脚本执行沙箱（auto=按平台强制系统沙箱，bwrap=强制 Linux bubblewrap，container=受限 Docker/K8s 容器模式）----
+    script_sandbox_mode: str = "auto"
+
     # ---- 数据库配置（空则回退本地 SQLite data/app.db）----
     database_url: str = ""
     db_pool_size: int = 10
@@ -242,6 +245,7 @@ def _load_settings() -> Settings:
         frontend_dist=Path(_env("FRONTEND_DIST", str(PROJECT_DIR / "frontend" / "dist"))),
         cors_origins=origins,
         ooxml_edit=_ooxml_edit_mode(),
+        script_sandbox_mode=_env("SCRIPT_SANDBOX_MODE", "auto").lower() or "auto",
         database_url=_resolve_database_url(),
         db_pool_size=_env_int("DB_POOL_SIZE", 10),
         db_max_overflow=_env_int("DB_MAX_OVERFLOW", 20),

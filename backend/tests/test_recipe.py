@@ -14,7 +14,7 @@ from sheetmate.engine.formulas.runner import apply_formula
 from sheetmate.engine.tables.workspace import Workspace
 from sheetmate.recipe.definition.compiler import compile_from_workspace
 from sheetmate.recipe.learning.differ import diff_tables, diff_to_text
-from sheetmate.recipe.execution.runner import InputSource, RecipeRunner, RepairContext
+from sheetmate.recipe.execution.runner import InputSource, RecipeRunner, RepairContext, repair_version_note
 from sheetmate.recipe.learning.matcher import Candidate, match_inputs
 from sheetmate.recipe.definition.schema import Recipe, check_recipe, file_pattern_from_name
 from sheetmate.recipe.validation.comparison import verify_outputs
@@ -287,3 +287,134 @@ def test_logic_node_fallback_policy_and_hybrid_runner():
     props = save_tool.parameters["properties"]
     assert "mode" not in props
     assert "instruction" not in props
+
+
+def test_repair_version_note_summarizes_cause_and_changes():
+    structured_report = {
+        "repaired_steps": [1],
+        "steps": [
+            {
+                "step_id": 1,
+                "name": "填写账单总表",
+                "attempts": [
+                    {
+                        "attempt": 1,
+                        "error": "Traceback (most recent call last):\n  File \"script.py\", line 12\nAttributeError: 'MergedCell' object attribute 'value' is read-only",
+                        "explanation": (
+                            "修正方案：处理对象：「账单总表.xlsx」\n"
+                            "问题依据：脚本执行失败：AttributeError: 'MergedCell' object attribute 'value' is read-only\n"
+                            "实际修改：处理字段从「店铺」改为「店铺名称」。\n"
+                            "处理对象：账单总表.xlsx\n"
+                            "问题依据：写入汇总行时目标单元格位于合并区域内触发只读异常\n"
+                            "调整内容：原先直接向合并单元格写入值，现改为先定位所属合并区域左上角锚点单元格后再写入。\n"
+                            "校验目标：重新执行后确认金额合计一致。"
+                        ),
+                    }
+                ],
+            }
+        ],
+    }
+    note = repair_version_note(structured_report)
+    assert "第 1 步「填写账单总表」" in note
+    assert "处理字段从「店铺」改为「店铺名称」" in note
+    assert "锚点单元格" in note
+    assert "触发原因：写入汇总行时目标单元格位于合并区域内触发只读异常" in note
+    assert "Traceback" not in note
+
+    multi_report = {
+        "repaired_steps": [1, 3],
+        "steps": [
+            {
+                "step_id": 1,
+                "name": "清洗订单",
+                "attempts": [{"attempt": 1, "error": "列「店铺」不存在", "explanation": "自动修复：列名改为「店铺名称」"}],
+            },
+            {
+                "step_id": 3,
+                "name": "金额汇总",
+                "attempts": [{"attempt": 1, "error": "金额列含空文本导致求和失败", "explanation": "调整内容：求和前将空文本转为 0"}],
+            },
+        ],
+    }
+    multi_note = repair_version_note(multi_report)
+    assert "共修复 2 步" in multi_note
+    assert "第 1 步「清洗订单」" in multi_note
+    assert "第 3 步「金额汇总」" in multi_note
+    assert "列名改为「店铺名称」" in multi_note
+    assert "求和前将空文本转为 0" in multi_note
+
+    assert repair_version_note({"repaired_steps": [], "steps": []}, base_note="手动调整第 2 步参数后重跑") == "手动调整第 2 步参数后重跑"
+
+
+def test_replay_auto_repair_creates_new_version_with_clear_note(client, samples, monkeypatch):
+    from sheetmate.db.session import session_scope
+    from sheetmate.services.workflows import replay as replay_service
+    from sheetmate.services.workflows import service as recipe_service
+    from tests.conftest import read_sse
+
+    # 1. 创建客户并保存一个故意写错第 3 步列名的 v1 流程
+    customer = client.post("/api/customers", json={"name": "自动修复版本测试客户"}).json()["customer"]
+    cid = customer["id"]
+    body = demo_recipe_body()
+    body["customer_id"] = cid
+    body["steps"][2]["params"]["key"] = "店铺"  # 触发第 3 步修复
+    with session_scope() as db:
+        v1_recipe = Recipe(**body)
+        v1_recipe.metadata["version_note"] = "初始版本"
+        saved_v1 = recipe_service.save_recipe(db, v1_recipe)
+        recipe_id = saved_v1.recipe_id
+
+    # 2. 上传样例输入文件
+    def _upload(path):
+        with open(path, "rb") as fh:
+            resp = client.post(f"/api/customers/{cid}/files", files={"file": (path.name, fh)})
+        assert resp.status_code == 200
+        return resp.json()["file"]["file_id"]
+
+    fee_id = _upload(samples["fees_sep"])
+    owner_id = _upload(samples["owners"])
+
+    # 3. 拦截延迟修复器为可控修复器，模拟 AI 修复第 3 步
+    class _FakeLazyRepairer:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def repair(self, ctx: RepairContext):
+            params = dict(ctx.step.params)
+            params["key"] = "店铺名称"
+            return ctx.step.model_copy(update={
+                "params": params,
+                "explanation": (
+                    "修正方案：处理对象：「运费明细」\n"
+                    "问题依据：找不到匹配列「店铺」\n"
+                    "实际修改：匹配字段从「店铺」改为「店铺名称」。\n"
+                    "调整内容：将关联店铺归属表时的匹配列由「店铺」更正为实际存在的「店铺名称」。"
+                ),
+            })
+
+    monkeypatch.setattr(replay_service, "_LazyGuardedStepRepairer", _FakeLazyRepairer)
+
+    # 4. 执行流程：默认开启自动修复且保存为新版本（不覆盖 v1）
+    events = read_sse(client.post(f"/api/recipes/{recipe_id}/run", json={
+        "file_ids": [fee_id, owner_id],
+        "scoped": True,
+    }))
+    saved_event = next((e for e in events if e.get("type") == "recipe_saved"), None)
+    assert saved_event is not None, events
+    assert saved_event["version"] == 2
+    assert saved_event["overwritten"] is False
+    assert "第 3 步" in saved_event["version_note"]
+    assert "匹配字段从「店铺」改为「店铺名称」" in saved_event["version_note"]
+    assert "触发原因" in saved_event["version_note"]
+
+    # 5. 检查数据库：v1 保持原样，v2 为新版本且版本说明清晰、来源为 AI
+    with session_scope() as db:
+        v1 = recipe_service.get_recipe(db, recipe_id, version=1)
+        v2 = recipe_service.get_recipe(db, recipe_id, version=2)
+        assert v1.step(3).params["key"] == "店铺"
+        assert v2.step(3).params["key"] == "店铺名称"
+        assert v2.created_by == "ai"
+        ver_list = recipe_service.versions(db, recipe_id)
+        assert [v["version"] for v in ver_list] == [2, 1]
+        assert ver_list[0]["note"] == saved_event["version_note"]
+        assert ver_list[1]["note"] == "初始版本"
