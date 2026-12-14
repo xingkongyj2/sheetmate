@@ -130,7 +130,7 @@ class Settings:
     oss_payload_signing: str = "auto"
     oss_request_checksum: str = "when_required"
     oss_response_checksum: str = "when_required"
-    oss_connect_timeout: int = 10
+    oss_connect_timeout: int = 4
     oss_read_timeout: int = 120
     oss_max_retries: int = 4
     oss_multipart_threshold_mb: int = 16
@@ -268,7 +268,7 @@ def _load_settings() -> Settings:
         oss_payload_signing=_env("OSS_PAYLOAD_SIGNING", "auto") or "auto",
         oss_request_checksum=_env("OSS_REQUEST_CHECKSUM", "when_required"),
         oss_response_checksum=_env("OSS_RESPONSE_CHECKSUM", "when_required"),
-        oss_connect_timeout=_env_int("OSS_CONNECT_TIMEOUT", 10),
+        oss_connect_timeout=_env_int("OSS_CONNECT_TIMEOUT", 4),
         oss_read_timeout=_env_int("OSS_READ_TIMEOUT", 120),
         oss_max_retries=_env_int("OSS_MAX_RETRIES", 4),
         oss_multipart_threshold_mb=_env_int("OSS_MULTIPART_THRESHOLD_MB", 16),

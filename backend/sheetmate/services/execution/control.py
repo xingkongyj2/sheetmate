@@ -12,7 +12,7 @@ from typing import Any
 from sqlalchemy import select
 
 from sheetmate.core.config.settings import settings
-from sheetmate.core.storage import ref_exists
+from sheetmate.core.storage import is_remote_ref, ref_exists
 from sheetmate.db.session import session_scope
 from sheetmate.db.models import AgentExecution, AgentToolReceipt, Conversation, Message, User
 from sheetmate.services.conversations import service as conversations
@@ -35,8 +35,13 @@ def input_snapshot(db: Any, conv: Conversation, baseline: dict[str, Any] | None 
     for record in records:
         if baseline is not None and record.kind == "output" and record.id not in previous:
             continue
+        previous_version = (record.profile or {}).get(FILE_VERSION_KEY)
+        if is_remote_ref(record.stored_path) and isinstance(previous_version, dict) and previous_version.get("sha256"):
+            # OSS 对象仅由应用上传/替换/原位脱敏写入并同步更新 file_probe_version，
+            # 启动对话时直接取数据库记录的 sha256，避免发消息前串行 N 次远端 HEAD/下载卡住 SSE 建连。
+            identities[record.id] = str(previous_version["sha256"])
+            continue
         if ref_exists(record.stored_path):
-            previous_version = (record.profile or {}).get(FILE_VERSION_KEY)
             identities[record.id] = stored_content_digest(
                 record.stored_path, previous=previous_version if isinstance(previous_version, dict) else None,
             )

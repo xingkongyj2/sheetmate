@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 文件预览页：在新的标签页里整页展示一个文件（表格或图片）。刷新、复制地址都停在这个文件。 */
 import { CircleAlert } from '@lucide/vue'
-import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, h, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { fileApi } from '@/api'
@@ -9,7 +9,12 @@ import { errorText } from '@/api/http'
 import type { FileInfo } from '@/api/types'
 import MascotLoader from '@/components/brand/MascotLoader.vue'
 
-const WorkbookPreview = defineAsyncComponent(() => import('@/features/workbook-preview/WorkbookPreview.vue'))
+const PreviewLoading = () => h(MascotLoader, { size: 'lg', class: 'h-dvh', label: '正在加载表格查看器…' })
+const WorkbookPreview = defineAsyncComponent({
+  loader: () => import('@/features/workbook-preview/WorkbookPreview.vue'),
+  loadingComponent: PreviewLoading,
+  delay: 0,
+})
 const route = useRoute()
 const router = useRouter()
 const file = ref<FileInfo>()

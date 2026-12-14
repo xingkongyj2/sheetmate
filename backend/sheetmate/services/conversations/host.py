@@ -31,7 +31,7 @@ from sheetmate.services.workflows import service as recipe_service
 from sheetmate.services.workflows import runs as run_service
 from sheetmate.services.execution.workspace import AnalysisWorkspace
 from sheetmate.core.errors import Conflict, Forbidden, NotFound, ServiceError
-from sheetmate.core.storage import materialize_ref, ref_exists
+from sheetmate.core.storage import is_remote_ref, materialize_ref, ref_exists
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +240,10 @@ class ConversationHost:
             if entry is None:
                 continue
             stored_ref, previous = entry
+            if is_remote_ref(stored_ref) and isinstance(previous, dict) and previous.get("sha256"):
+                if str(previous["sha256"]) != expected_version:
+                    stale[file_id] = name
+                continue
             if ref_exists(stored_ref) and stored_content_digest(stored_ref, previous=previous) != expected_version:
                 stale[file_id] = name
         refreshed = []

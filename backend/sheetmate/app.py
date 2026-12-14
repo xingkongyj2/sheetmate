@@ -102,6 +102,10 @@ def create_app() -> FastAPI:
     async def _value_error(_: Request, exc: ValueError) -> JSONResponse:
         return _error(400, "bad_request", str(exc))
 
+    @app.exception_handler(FileNotFoundError)
+    async def _file_not_found(_: Request, _exc: FileNotFoundError) -> JSONResponse:
+        return _error(404, "not_found", "文件不存在或已被删除")
+
     @app.get("/api/health")
     def health() -> dict:
         from sheetmate.db.session import engine

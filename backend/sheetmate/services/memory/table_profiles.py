@@ -28,7 +28,7 @@ FILE_VERSION_KEY = "file_probe_version"
 FILE_MEMORY_KEY = "table_probe_memory"
 
 
-_STAT_DIGEST_CACHE: OrderedDict[tuple[str, int, int, int, int], str] = OrderedDict()
+_STAT_DIGEST_CACHE: OrderedDict[tuple[Any, ...], str] = OrderedDict()
 _STAT_DIGEST_LOCK = threading.Lock()
 _STAT_DIGEST_LIMIT = 512
 
@@ -72,7 +72,7 @@ def file_version(path: Path, previous: dict[str, Any] | None = None) -> dict[str
 
 
 def stored_file_version(ref: str | Path, previous: dict[str, Any] | None = None) -> dict[str, Any]:
-    """统一版本校验（同时支持本地路径与 oss:// 对象）：优先比对远端 ETag/大小，避免无变动文件重复下载。"""
+    """统一版本校验（同时支持本地路径与 oss:// 对象）：优先比对远端 ETag/大小与进程内缓存，避免无变动文件重复下载。"""
     if not is_remote_ref(ref):
         return file_version(Path(ref), previous)
     meta = ref_stat(ref)
@@ -83,8 +83,20 @@ def stored_file_version(ref: str | Path, previous: dict[str, Any] | None = None)
             return {**previous, "size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag}
         if not meta.etag and previous.get("size") == meta.size and previous.get("mtime_ns") == meta.mtime_ns:
             return {**previous, "size": meta.size, "mtime_ns": meta.mtime_ns}
+    cache_key = ("oss", str(ref), meta.size, meta.mtime_ns, meta.etag)
+    with _STAT_DIGEST_LOCK:
+        hit = _STAT_DIGEST_CACHE.get(cache_key)
+        if hit is not None:
+            _STAT_DIGEST_CACHE.move_to_end(cache_key)
+            return {"size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag, "sha256": hit}
     local = materialize_ref(ref)
-    return {"size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag, "sha256": content_digest(local)}
+    digest = content_digest(local)
+    with _STAT_DIGEST_LOCK:
+        _STAT_DIGEST_CACHE[cache_key] = digest
+        _STAT_DIGEST_CACHE.move_to_end(cache_key)
+        while len(_STAT_DIGEST_CACHE) > _STAT_DIGEST_LIMIT:
+            _STAT_DIGEST_CACHE.popitem(last=False)
+    return {"size": meta.size, "mtime_ns": meta.mtime_ns, "etag": meta.etag, "sha256": digest}
 
 
 def stored_content_digest(ref: str | Path, *, previous: dict[str, Any] | None = None) -> str:
@@ -106,18 +118,26 @@ def file_memories_text(records: Iterable[FileRecord], loaded_file_ids: set[str] 
             continue
         heading = f"文件 file_id={record.id}「{record.filename}」（尚未加载到工作区）"
         previous = profile.get(FILE_VERSION_KEY) or {}
-        if not ref_exists(record.stored_path):
-            blocks.append(heading + "：原件不可用，无法验证已有探测；不要引用旧结构或统计。")
-            continue
-        if not previous.get("sha256"):
-            blocks.append(heading + "：历史探测缺少文件版本，需先调用 load_file 重新验证后使用。")
-            continue
-        current = stored_file_version(record.stored_path, previous)
-        if current["sha256"] != previous["sha256"]:
-            blocks.append(heading + "：原件已更新，旧探测失效；需先调用 load_file 读取当前版本。")
-            continue
-        if current != previous:
-            record.profile = {**profile, FILE_VERSION_KEY: current}
+        if is_remote_ref(record.stored_path):
+            # OSS 对象只在系统上传/替换/原位脱敏时变更并同步更新数据库中的 file_probe_version，
+            # 这里直接复用数据库版本，避免每轮对话对所有未加载文件串行发起远端 HEAD。
+            if not previous.get("sha256"):
+                blocks.append(heading + "：历史探测缺少文件版本，需先调用 load_file 重新验证后使用。")
+                continue
+            current = previous
+        else:
+            if not ref_exists(record.stored_path):
+                blocks.append(heading + "：原件不可用，无法验证已有探测；不要引用旧结构或统计。")
+                continue
+            if not previous.get("sha256"):
+                blocks.append(heading + "：历史探测缺少文件版本，需先调用 load_file 重新验证后使用。")
+                continue
+            current = stored_file_version(record.stored_path, previous)
+            if current["sha256"] != previous["sha256"]:
+                blocks.append(heading + "：原件已更新，旧探测失效；需先调用 load_file 读取当前版本。")
+                continue
+            if current != previous:
+                record.profile = {**profile, FILE_VERSION_KEY: current}
         saved = profile.get(FILE_MEMORY_KEY) or {}
         memories = (saved.get("sheets") or {}) if saved.get("sha256") == current["sha256"] else {}
         descriptions = []

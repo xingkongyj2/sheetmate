@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import select
 
 from sheetmate.db.models import Message, RecipeRecord, Run
-from sheetmate.engine.scripts.store import iter_script_records
+from sheetmate.engine.scripts.store import invalidate_script_cache, iter_script_records
 
 _SCRIPT_ID = re.compile(r"scr_[0-9a-f]{32}\Z")  # 校验一个完整的脚本 ID（fullmatch 用）
 # 在一大段 JSON 文本里找脚本 ID 用这个：不能带 \Z 结尾锚点，否则永远一个也找不到，
@@ -50,5 +50,6 @@ def queue_unreferenced_scope_scripts(db: Any, *, customer_ids: set[str] | None =
                     not scoped or origin.get("global_access") or script_id in used):
                 continue
             db.info.setdefault("deleted_aux_paths", set()).update(refs)
+            invalidate_script_cache(script_id)
         except (OSError, ValueError, TypeError):
             continue

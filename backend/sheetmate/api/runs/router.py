@@ -15,7 +15,7 @@ from sheetmate.api.runs.schemas import RerunBody
 from sheetmate.core.config.settings import settings
 from sheetmate.core.errors import Forbidden, NotFound, ServiceError
 from sheetmate.db.models import Conversation, Customer, RecipeRecord, User
-from sheetmate.db.session import get_db
+from sheetmate.db.session import get_db, session_scope
 from sheetmate.services.execution.jobs import jobs
 from sheetmate.services.identity.auth import can_access_customer, require_customer
 from sheetmate.services.workflows import replay as replay_service
@@ -99,19 +99,22 @@ async def run_events(
     snapshot: bool = True,
     after_id: int | None = None,
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
-    db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
     """实时订阅某次运行的事件流（支持快照回放与断线续传）；若任务已结束则立刻返回终态。"""
-    run = run_service.get_run(db, run_id)
-    _check(db, user, run)
-    job = jobs.get(f"run:{run_id}")
+    # 鉴权与状态检查用短事务立即释放，避免 SSE 长连接全程占用数据库连接池。
+    with session_scope() as db:
+        run = run_service.get_run(db, run_id)
+        _check(db, user, run)
+        job = jobs.get(f"run:{run_id}")
+        if job is None:
+            run_service.reconcile_orphan_run(db, run, active_job_exists=False)
+            final_status = run.status
+        else:
+            final_status = ""
     if job is not None:
         cursor = after_id if after_id is not None and after_id > 0 else parse_last_event_id(last_event_id)
         return sse_response(job, snapshot=snapshot and cursor is None, last_event_id=cursor)
-    if run_service.reconcile_orphan_run(db, run, active_job_exists=False):
-        db.commit()
-    final_status = run.status
 
     async def finished_stream():
         payload = json.dumps({"type": "done", "run_id": run_id, "status": final_status}, ensure_ascii=False)

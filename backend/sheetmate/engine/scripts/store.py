@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -27,6 +28,45 @@ MAX_TITLE_LENGTH = 15      # 脚本标题（以及 Python 步骤的名字）最�
 _TITLE_BREAKS = "，,、；;。：:（("
 _BRACKETS = {"（": "）", "(": ")", "「": "」", "《": "》", "【": "】", "[": "]"}
 _BIND_LOCK = threading.RLock()
+_CACHE_LOCK = threading.Lock()
+_SCRIPT_CACHE: OrderedDict[tuple[Any, str], dict[str, str]] = OrderedDict()
+_BOUND_ORIGIN_CACHE: OrderedDict[tuple[Any, str], dict[str, Any]] = OrderedDict()
+_SCRIPT_CACHE_LIMIT = 512
+_ORIGIN_CACHE_LIMIT = 2048
+
+
+def _cache_namespace(storage: Any) -> tuple[Any, ...]:
+    return (id(storage), getattr(storage, "bucket", ""), getattr(storage, "prefix", ""))
+
+
+def _lru_get(cache: OrderedDict[tuple[Any, str], dict[str, Any]], key: tuple[Any, str]) -> dict[str, Any] | None:
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return dict(hit)
+    return None
+
+
+def _lru_set(cache: OrderedDict[tuple[Any, str], dict[str, Any]], key: tuple[Any, str],
+             value: dict[str, Any], limit: int) -> None:
+    with _CACHE_LOCK:
+        cache[key] = dict(value)
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+
+def invalidate_script_cache(script_id: str | None = None) -> None:
+    """清理远端不可变脚本与写一次来源的内存缓存（脚本被删或测试切换时调用）。"""
+    with _CACHE_LOCK:
+        if script_id is None:
+            _SCRIPT_CACHE.clear()
+            _BOUND_ORIGIN_CACHE.clear()
+            return
+        for cache in (_SCRIPT_CACHE, _BOUND_ORIGIN_CACHE):
+            for key in [k for k in cache if k[1] == script_id]:
+                cache.pop(key, None)
 
 
 def _folder() -> Path:
@@ -88,6 +128,7 @@ def save_script(code: str, title: str = "") -> dict[str, str]:
         except BaseException:
             storage.delete(py_ref)
             raise
+        _lru_set(_SCRIPT_CACHE, (_cache_namespace(storage), script_id), {**metadata, "code": code}, _SCRIPT_CACHE_LIMIT)
         return metadata
 
     folder = _folder()
@@ -132,6 +173,13 @@ def _read_metadata(script_id: str) -> dict[str, Any]:
 
 def read_script(script_id: str) -> dict[str, str]:
     storage = get_storage()
+    if storage.is_remote:
+        if not isinstance(script_id, str) or not _SCRIPT_ID.fullmatch(script_id):
+            raise ValueError("脚本 ID 不正确")
+        cache_key = (_cache_namespace(storage), script_id)
+        cached = _lru_get(_SCRIPT_CACHE, cache_key)
+        if cached is not None:
+            return cached
     try:
         metadata = _read_metadata(script_id)
         if storage.is_remote:
@@ -139,12 +187,17 @@ def read_script(script_id: str) -> dict[str, str]:
             raw = storage.get_bytes(py_ref)
             if len(raw) > MAX_SCRIPT_BYTES:
                 raise ValueError("脚本文件超过大小限制")
-            return {
+            result = {
                 "script_id": script_id,
                 "script_title": normalize_script_title(metadata["script_title"]),
                 "script_filename": f"{script_id}.py",
                 "code": _source(raw.decode("utf-8")),
             }
+            ns = _cache_namespace(storage)
+            _lru_set(_SCRIPT_CACHE, (ns, script_id), result, _SCRIPT_CACHE_LIMIT)
+            if isinstance(metadata.get("origin"), dict):
+                _lru_set(_BOUND_ORIGIN_CACHE, (ns, script_id), metadata["origin"], _ORIGIN_CACHE_LIMIT)
+            return dict(result)
 
         source_path = _folder() / f"{script_id}.py"
         if source_path.is_symlink():
@@ -191,6 +244,19 @@ def resolve_script_code(params: dict[str, Any]) -> str:
 
 def script_origin(script_id: str) -> dict[str, Any] | None:
     """Internal provenance; never included in the public script payload."""
+    storage = get_storage()
+    if storage.is_remote:
+        if not isinstance(script_id, str) or not _SCRIPT_ID.fullmatch(script_id):
+            raise ValueError("脚本 ID 不正确")
+        cache_key = (_cache_namespace(storage), script_id)
+        cached = _lru_get(_BOUND_ORIGIN_CACHE, cache_key)
+        if cached is not None:
+            return cached
+        origin = _read_metadata(script_id).get("origin")
+        if isinstance(origin, dict):
+            _lru_set(_BOUND_ORIGIN_CACHE, cache_key, origin, _ORIGIN_CACHE_LIMIT)
+            return dict(origin)
+        return None
     origin = _read_metadata(script_id).get("origin")
     return origin if isinstance(origin, dict) else None
 
@@ -201,27 +267,42 @@ def bind_script(script_id: str, *, user_id: int | None = None, customer_id: str 
     if not (user_id is not None or customer_id or conversation_id or global_access):
         return
     storage = get_storage()
-    with _BIND_LOCK:
-        read_script(script_id)
-        if storage.is_remote:
-            meta_key = make_script_key(script_id, "json")
-            meta_ref = storage.make_ref(meta_key)
-            metadata = json.loads(storage.get_bytes(meta_ref).decode("utf-8"))
-            if isinstance(metadata.get("origin"), dict):
+    if storage.is_remote:
+        if not isinstance(script_id, str) or not _SCRIPT_ID.fullmatch(script_id):
+            raise ValueError("脚本 ID 不正确")
+        cache_key = (_cache_namespace(storage), script_id)
+        if _lru_get(_BOUND_ORIGIN_CACHE, cache_key) is not None:
+            return
+        with _BIND_LOCK:
+            if _lru_get(_BOUND_ORIGIN_CACHE, cache_key) is not None:
                 return
-            metadata["origin"] = {
+            try:
+                metadata = _read_metadata(script_id)
+            except (OSError, StorageError, UnicodeDecodeError) as exc:
+                raise ValueError("脚本文件不存在或无法读取，请重新生成脚本") from exc
+            if isinstance(metadata.get("origin"), dict):
+                _lru_set(_BOUND_ORIGIN_CACHE, cache_key, metadata["origin"], _ORIGIN_CACHE_LIMIT)
+                return
+            # 首次绑定前确认脚本正文完整可读（刚 save_script 过的会直接命中 _SCRIPT_CACHE，零额外请求）。
+            read_script(script_id)
+            origin = {
                 "user_id": user_id,
                 "customer_id": customer_id,
                 "conversation_id": conversation_id,
                 "global_access": bool(global_access),
             }
+            metadata["origin"] = origin
+            meta_key = make_script_key(script_id, "json")
             storage.put_bytes(
                 meta_key,
                 json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
                 content_type="application/json; charset=utf-8",
             )
+            _lru_set(_BOUND_ORIGIN_CACHE, cache_key, origin, _ORIGIN_CACHE_LIMIT)
             return
 
+    with _BIND_LOCK:
+        read_script(script_id)
         metadata_path = _folder() / f"{script_id}.json"
         with metadata_path.open(encoding="utf-8") as source:
             metadata = json.load(source)

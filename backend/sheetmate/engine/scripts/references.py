@@ -52,23 +52,32 @@ def externalize_script_references(value: Any, *, python: bool = False, title: st
     return item
 
 
-def bind_script_references(value: Any, **scope: Any) -> None:
-    """新建的脚本随所属记录绑定权限；已有脚本的来源不会被改写。"""
+def _collect_script_ids(value: Any, out: list[str], seen: set[str]) -> None:
     if isinstance(value, list):
         for item in value:
-            bind_script_references(item, **scope)
+            _collect_script_ids(item, out, seen)
     elif isinstance(value, dict):
-        if isinstance(value.get("script_id"), str):
-            try:
-                bind_script(value["script_id"], **scope)
-            except (ValueError, OSError):
-                # 保留损坏引用，让查看器显示具体错误，不阻断整条历史记录。
-                pass
+        script_id = value.get("script_id")
+        if isinstance(script_id, str) and script_id not in seen:
+            seen.add(script_id)
+            out.append(script_id)
         for field in value.values():
             if isinstance(field, (dict, list)):
-                bind_script_references(field, **scope)
+                _collect_script_ids(field, out, seen)
             elif isinstance(field, str) and field.lstrip().startswith("{"):
                 try:
-                    bind_script_references(json.loads(field.split("\n", 1)[0]), **scope)
+                    _collect_script_ids(json.loads(field.split("\n", 1)[0]), out, seen)
                 except ValueError:
                     pass
+
+
+def bind_script_references(value: Any, **scope: Any) -> None:
+    """新建的脚本随所属记录绑定权限；已有脚本的来源不会被改写。"""
+    script_ids: list[str] = []
+    _collect_script_ids(value, script_ids, set())
+    for script_id in script_ids:
+        try:
+            bind_script(script_id, **scope)
+        except (ValueError, OSError):
+            # 保留损坏引用，让查看器显示具体错误，不阻断整条历史记录。
+            pass

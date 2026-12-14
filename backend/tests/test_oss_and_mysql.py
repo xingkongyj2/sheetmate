@@ -39,8 +39,10 @@ class _FakeS3Client:
         self.objects: dict[tuple[str, str], tuple[bytes, str, str, datetime]] = {}
         self.fail_v2_list = fail_v2_list
         self.fail_batch_delete = fail_batch_delete
+        self.counts = {"put": 0, "head": 0, "get": 0}
 
     def put_object(self, *, Bucket: str, Key: str, Body: Any, ContentType: str = "application/octet-stream"):
+        self.counts["put"] += 1
         data = Body.read() if hasattr(Body, "read") else bytes(Body)
         etag = hashlib.md5(data).hexdigest()
         self.objects[(Bucket, Key)] = (data, etag, ContentType, datetime.now(timezone.utc))
@@ -52,6 +54,7 @@ class _FakeS3Client:
         self.put_object(Bucket=Bucket, Key=Key, Body=data, ContentType=ctype)
 
     def head_object(self, *, Bucket: str, Key: str):
+        self.counts["head"] += 1
         item = self.objects.get((Bucket, Key))
         if item is None:
             raise _ClientError("404", 404, "Not Found")
@@ -59,6 +62,7 @@ class _FakeS3Client:
         return {"ContentLength": len(data), "ETag": f'"{etag}"', "ContentType": ctype, "LastModified": mtime}
 
     def get_object(self, *, Bucket: str, Key: str):
+        self.counts["get"] += 1
         item = self.objects.get((Bucket, Key))
         if item is None:
             raise _ClientError("NoSuchKey", 404, "Not Found")
@@ -442,3 +446,78 @@ def test_mysql_dialect_full_compatibility():
     finally:
         Base.metadata.drop_all(eng)
         eng.dispose()
+
+
+def test_oss_hot_paths_avoid_redundant_remote_roundtrips(client, tmp_path):
+    """回归：OSS 模式下查会话、列文件、启动对话快照不得触发 N× 远端 HEAD/GET 风暴。"""
+    from sheetmate.db.models import Conversation, User
+    from sheetmate.db.session import session_scope
+    from sheetmate.engine.scripts import references as script_refs
+    from sheetmate.engine.scripts import store as script_store
+    from sheetmate.services.conversations import service as conv_service
+    from sheetmate.services.execution import control as execution_control
+
+    fake = _FakeS3Client()
+    previous_storage = get_storage()
+    oss = S3Storage(
+        S3Config(
+            endpoint_url="https://oss.sf-internal.local",
+            bucket="sf-sheetmate",
+            access_key_id="ak",
+            secret_access_key="sk",
+            prefix="hotpath-test",
+            cache_dir=tmp_path / "oss_cache",
+        ),
+        client=fake,
+    )
+    set_storage(oss)
+    script_store.invalidate_script_cache()
+    try:
+        cust = client.post("/api/customers", json={"name": "热路径测试客户"}).json()["customer"]
+        conv_res = client.post("/api/conversations", json={"customer_id": cust["id"], "title": "测试会话"})
+        assert conv_res.status_code == 200
+        conv_id = conv_res.json()["conversation"]["id"]
+
+        sample_xlsx = _xlsx_bytes([["运单号", "金额"], ["SF001", 12.5]])
+        for idx in range(5):
+            up = client.post(
+                f"/api/conversations/{conv_id}/files",
+                files={"file": (f"账单_{idx}.xlsx", sample_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            )
+            assert up.status_code == 200, up.text
+
+        saved = script_store.save_script("print('fast')\n", "热路径脚本")
+        sid = saved["script_id"]
+        # 模拟一条包含 30 次同一 script_id 引用的助手消息事件
+        events = [{"type": "tool_call", "tool": "run_python_script", "params": {"script_id": sid}} for _ in range(30)]
+        with session_scope() as db:
+            conv = db.get(Conversation, conv_id)
+            assert conv is not None
+            conv_service.add_message(db, conv, "assistant", "完成", events=events)
+
+        # 1. 热缓存状态：查会话详情 + 查文件列表 + 启动对话 input_snapshot 全程 0 次 OSS 网络请求
+        fake.counts = {"put": 0, "head": 0, "get": 0}
+        detail = client.get(f"/api/conversations/{conv_id}")
+        assert detail.status_code == 200, detail.text
+        assert len(detail.json()["conversation"]["files"]) == 5
+
+        with session_scope() as db:
+            conv = db.get(Conversation, conv_id)
+            assert conv is not None
+            snap = execution_control.input_snapshot(db, conv)
+            assert len(snap["files"]) == 5
+
+        assert fake.counts == {"put": 0, "head": 0, "get": 0}, f"unexpected OSS traffic on hot read: {fake.counts}"
+
+        # 2. 冷启动状态（清空脚本缓存）：30 次重复 script_id 引用也仅需 1 次 GET(.json)，之后归零
+        script_store.invalidate_script_cache()
+        fake.counts = {"put": 0, "head": 0, "get": 0}
+        script_refs.bind_script_references(events, conversation_id=conv_id)
+        assert fake.counts == {"put": 0, "head": 0, "get": 1}, f"expected single metadata GET on cold bind: {fake.counts}"
+
+        fake.counts = {"put": 0, "head": 0, "get": 0}
+        script_refs.bind_script_references(events, conversation_id=conv_id)
+        assert fake.counts == {"put": 0, "head": 0, "get": 0}
+    finally:
+        script_store.invalidate_script_cache()
+        set_storage(previous_storage)

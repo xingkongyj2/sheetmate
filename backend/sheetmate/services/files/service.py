@@ -667,7 +667,7 @@ def finalize_delivery(db: Session, *, conversation_id: str, candidate_file_ids: 
             continue  # 本轮重试阶段已自动清理的旧候选
         if record.kind != "output" or record.conversation_id != conversation_id:
             raise ServiceError("无法确认本轮生成文件的归属，尚未交付结果。")
-        if file_id in final_set and not ref_exists(record.stored_path):
+        if file_id in final_set and not _record_available(record):
             raise ServiceError("新的正式结果文件不存在，不能替换已有文件。")
         candidates[file_id] = record
     conversation = db.get(Conversation, conversation_id) if replacements else None
@@ -679,7 +679,7 @@ def finalize_delivery(db: Session, *, conversation_id: str, candidate_file_ids: 
                 or profile.get("intermediate") or profile.get("delivery_status") not in {None, "final"}
                 or not can_access_in_conversation(db, record, conversation_id=conversation_id,
                                                   customer_id=conversation.customer_id)
-                or not ref_exists(record.stored_path)):
+                or not _record_available(record)):
             raise ServiceError("只能替换当前会话或客户可访问的已交付结果文件。")
         replacements_to_check.append(record)
     retired = [record for record in replacements_to_check
@@ -762,10 +762,23 @@ def file_media_type(record: FileRecord) -> str:
     }.get(Path(record.filename).suffix.lower(), "application/octet-stream")
 
 
+def _record_available(record: FileRecord | None) -> bool:
+    """判断文件记录是否有效：
+    - 远程对象存储（oss://...）以数据库记录为真相源（写库前已确认上传成功、删除时同步删库删对象），
+      列表/元数据读取不再对每个文件发远程 HEAD，避免跨区网络抖动拖垮接口与连接池；
+    - 本地磁盘路径保留即时 is_file 检查。"""
+    if record is None or not record.stored_path:
+        return False
+    if is_remote_ref(record.stored_path):
+        return True
+    return ref_exists(record.stored_path)
+
+
 def get_file(db: Session, file_id: str) -> FileRecord:
     record = db.get(FileRecord, file_id)
-    if record is None or not ref_exists(record.stored_path):
+    if not _record_available(record):
         raise NotFound("文件不存在或已被删除")
+    assert record is not None
     return record
 
 
@@ -867,7 +880,7 @@ def _recipe_file_ids(db: Session, customer_id: str, recipe_id: str) -> set[str]:
             candidates = list(db.scalars(select(FileRecord).where(customer_file_condition(customer_id),
                                                                  FileRecord.filename == item["source_file"],
                                                                  FileRecord.kind != "output")))
-            candidates = [candidate for candidate in candidates if ref_exists(candidate.stored_path)]
+            candidates = [candidate for candidate in candidates if _record_available(candidate)]
             linked = set(db.scalars(select(FileConversation.file_id).where(
                 FileConversation.conversation_id == origin))) if origin else set()
             candidates.sort(key=lambda candidate: (0 if origin and candidate.conversation_id == origin
@@ -1142,13 +1155,7 @@ def list_files(db: Session, *, customer_id: str | None = None, conversation_id: 
     if not available_only:
         records = raw_records
     else:
-        remote_count = sum(1 for r in raw_records if is_remote_ref(r.stored_path))
-        if remote_count > 4:
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                flags = list(pool.map(lambda r: ref_exists(r.stored_path), raw_records))
-            records = [r for r, ok in zip(raw_records, flags) if ok]
-        else:
-            records = [record for record in raw_records if ref_exists(record.stored_path)]
+        records = [record for record in raw_records if _record_available(record)]
     if not include_run_scoped:
         records = exclude_run_scoped(db, records)
     return records

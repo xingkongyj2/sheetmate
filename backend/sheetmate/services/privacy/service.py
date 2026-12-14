@@ -25,7 +25,7 @@ from sheetmate.core.config.privacy_switch import sync_privacy_settings
 from sheetmate.core.config.settings import get_privacy_llm_settings, settings
 from sheetmate.core.errors import ServiceError
 from sheetmate.core.observability.conversation_log import bind_trace
-from sheetmate.core.storage import ref_exists
+from sheetmate.core.storage import is_remote_ref, ref_exists
 from sheetmate.db.models import Conversation, FileRecord, PrivacyEvent, PrivacyFile, User, now
 from sheetmate.db.session import session_scope
 from sheetmate.engine.tables.sql import quote_ident
@@ -802,7 +802,10 @@ def _unfinished_files(conversation_id: str) -> list[str]:
             scope.append(file_service.customer_file_condition(conversation.customer_id))
         records = db.scalars(select(FileRecord).where(or_(*scope), file_service.current_file_condition(),
                                                       FileRecord.kind.in_(("input", "expected"))))
-        candidates = [r.id for r in records if (r.profile or {}).get("sheets") and ref_exists(r.stored_path)]
+        candidates = [
+            r.id for r in records
+            if (r.profile or {}).get("sheets") and (is_remote_ref(r.stored_path) or ref_exists(r.stored_path))
+        ]
         if not candidates:
             return []
         ready = {row.file_id: row.applied or "" for row in db.scalars(
