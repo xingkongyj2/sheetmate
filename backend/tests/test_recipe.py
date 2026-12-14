@@ -418,3 +418,68 @@ def test_replay_auto_repair_creates_new_version_with_clear_note(client, samples,
         assert [v["version"] for v in ver_list] == [2, 1]
         assert ver_list[0]["note"] == saved_event["version_note"]
         assert ver_list[1]["note"] == "初始版本"
+
+
+def test_repair_skips_host_sandbox_error_and_blocks_file_step_sql_downgrade(tmp_path, monkeypatch):
+    from sheetmate.recipe.definition.schema import RecipeInput, RecipeStep
+    from sheetmate.recipe.execution import runner as runner_mod
+
+    df = pd.DataFrame({"订单号": ["A1"], "金额": [10.0]})
+    ws = Workspace(None)
+    ws.put_dataframe("订单", df, source="uploaded", filename="订单.xlsx")
+    recipe = Recipe(
+        name="文件交付脚本",
+        inputs=[RecipeInput(alias="订单", kind="table")],
+        steps=[
+            RecipeStep(
+                id=1,
+                name="生成账单文件",
+                kind="python",
+                formula="python_script",
+                params={
+                    "code": "raise RuntimeError('测试脚本错误')\n",
+                    "input_tables": ["订单"],
+                    "output_files": [{"ref": "step1/账单总表.xlsx", "name": "账单总表.xlsx"}],
+                },
+                output="step1",
+            )
+        ],
+        metadata={"explicit_outputs": True},
+    )
+
+    # 1. 宿主缺少沙箱基础设施时，绝不调用 AI 自动修复，避免把脚本改成 SQL 绕过沙箱
+    class _CountingRepairer:
+        def __init__(self):
+            self.calls = 0
+
+        async def repair(self, ctx: RepairContext):
+            self.calls += 1
+            return ctx.step.model_copy(update={
+                "kind": "sql",
+                "formula": "custom_sql",
+                "params": {"sql": 'SELECT * FROM "订单"', "inputs": ["订单"]},
+            })
+
+    monkeypatch.setattr(
+        runner_mod,
+        "execute_script",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("当前系统没有可用的脚本隔离设施（macOS sandbox-exec 或 Linux bubblewrap），未执行脚本")
+        ),
+    )
+    repairer1 = _CountingRepairer()
+    r1 = RecipeRunner(recipe.model_copy(deep=True), FormulaLibrary(), ws, repairer=repairer1, max_repair=2)
+    _run(r1, None, tmp_path / "env_err.xlsx")
+    assert repairer1.calls == 0
+    assert r1.report["status"] == "escalated"
+    assert not r1.recipe_changed
+
+    # 2. 即使脚本触发普通代码错误进入修复，也不允许把声明了 output_files 的 Python 步骤降级成 custom_sql
+    monkeypatch.undo()
+    repairer2 = _CountingRepairer()
+    r2 = RecipeRunner(recipe.model_copy(deep=True), FormulaLibrary(), ws, repairer=repairer2, max_repair=1)
+    _run(r2, None, tmp_path / "downgrade.xlsx")
+    assert repairer2.calls == 1
+    assert r2.report["status"] == "escalated"
+    assert not r2.recipe_changed
+    assert any("不能改为无法产出文件" in str(a.get("error")) for a in r2.report["steps"][0]["attempts"])

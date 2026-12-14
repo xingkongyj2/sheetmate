@@ -251,6 +251,20 @@ def _xlsx_merged_cells_summary(path: Path) -> dict[str, list[str]]:
     return result
 
 
+_ENV_ERROR_MARKERS = (
+    "当前系统没有可用的脚本隔离设施",
+    "无法启用脚本子进程隔离",
+    "当前 Linux 架构缺少脚本子进程隔离规则",
+    "未找到项目虚拟环境 Python",
+    "不支持的 SCRIPT_SANDBOX_MODE",
+)
+
+
+def _is_environment_error(error: str) -> bool:
+    """宿主缺少沙箱/虚拟环境等基础设施错误不应交由 AI 自动修改流程逻辑来绕过。"""
+    return bool(error) and any(marker in error for marker in _ENV_ERROR_MARKERS)
+
+
 def _validate_python_step_outputs(
     original_step: RecipeStep,
     original_code: str,
@@ -258,11 +272,22 @@ def _validate_python_step_outputs(
     produced: list[dict[str, Any]],
     consumed_refs: set[str],
 ) -> list[str]:
-    """核对 Python 步骤的输出契约；若是 AI 自动修复后的尝试，额外拦截删校验与垃圾/大面积未匹配输出。"""
+    """核对 Python 步骤的输出契约；若是 AI 自动修复后的尝试，额外拦截删校验、降级丢弃文件输出与垃圾输出。"""
     errors: list[str] = []
     repaired = current_step is not original_step
+    declared_rules = step_output_file_rules(
+        original_step.output, original_step.params, consumed_refs=consumed_refs, include_legacy_fixed=True,
+    )
 
-    if has_explicit_output_rules(original_step.params):
+    if repaired and original_step.kind == "python" and current_step.kind != "python" and declared_rules:
+        expected = "、".join(rule_display_name(rule) for rule in declared_rules)
+        errors.append(
+            f"原 Python 步骤需要交付正式输出文件（{expected}），不能改为无法产出文件的「{current_step.kind}」步骤；"
+            "请继续使用 python_script 并按原约定生成输出文件。"
+        )
+        return errors
+
+    if has_explicit_output_rules(original_step.params) or (repaired and declared_rules):
         rule_checks = evaluate_output_file_rules(
             [original_step], produced, consumed_refs=consumed_refs, step_id=original_step.id,
         )
@@ -270,10 +295,7 @@ def _validate_python_step_outputs(
             if check["status"] == "fail":
                 errors.append(check["message"])
             elif repaired and check["status"] == "warn" and check.get("rule_id", "").endswith("_extra"):
-                rules = step_output_file_rules(
-                    original_step.output, original_step.params, consumed_refs=consumed_refs, include_legacy_fixed=True,
-                )
-                if rules and all(r.mode == "fixed" for r in rules):
+                if declared_rules and all(r.mode == "fixed" for r in declared_rules):
                     errors.append(
                         f"修复后的脚本额外生成了原流程未声明的文件（{check.get('actual')}），"
                         "请只交付原流程约定的正式输出文件，不要产出多余文件。"
@@ -965,8 +987,8 @@ class RecipeRunner:
                 failed = [a for a in assertions if a["status"] == "fail" and a["severity"] == "error"]
                 if failed:
                     raise _AssertionFailure([a["message"] for a in failed])
-                if current.kind == "python":
-                    pending = self._pending_python.get(current.id)
+                if current.kind == "python" or step.kind == "python":
+                    pending = self._pending_python.get(current.id) if current.kind == "python" else None
                     produced = list(pending["artifacts"]) if pending else []
                     output_errors = _validate_python_step_outputs(
                         step, original_code, current, produced, self._consumed_refs(),
@@ -984,7 +1006,7 @@ class RecipeRunner:
                                  **({"stderr": script_stderr} if script_stderr else {})})
                 yield {"type": "recipe_step_error", "step_id": step.id, "error": error, "attempt": len(attempts)}
                 fixed = None
-                if self.repairer is not None and len(attempts) <= self.max_repair:
+                if self.repairer is not None and len(attempts) <= self.max_repair and not _is_environment_error(error):
                     yield {"type": "recipe_repair", "step_id": step.id, "attempt": len(attempts), "status": "trying"}
                     if cached_files_text is None:
                         cached_files_text = await self._in_worker(self._repair_files_text, step)
