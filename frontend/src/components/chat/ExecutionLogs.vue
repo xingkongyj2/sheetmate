@@ -3,6 +3,7 @@ import { Check, ChevronDown, CircleAlert, Copy, FileCode2, LoaderCircle, Search 
 import { computed, ref, watch } from 'vue'
 
 import type { UiMessage } from '@/composables/chatModel'
+import { writeClipboardText } from '@/composables/clipboard'
 import ScriptFile from '@/components/common/ScriptFile.vue'
 import { buildExecutionLogs, exportExecutionLogs, filterExecutionLogs, formatLogValue, type LogFilter } from '@/composables/executionLogs'
 import { useToast } from '@/composables/useToast'
@@ -32,11 +33,12 @@ function isExpanded(key: string) {
 }
 
 async function copy(text: string, key: string) {
-  try {
-    await navigator.clipboard.writeText(text)
+  if (await writeClipboardText(text)) {
     copied.value = key
     window.setTimeout(() => { if (copied.value === key) copied.value = '' }, 1800)
-  } catch { toast.error('复制失败，请选中日志内容复制。') }
+  } else {
+    toast.error('复制失败，请选中日志内容复制。')
+  }
 }
 </script>
 

@@ -2,6 +2,8 @@
 import { Check, Copy } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 
+import { writeClipboardText } from '@/composables/clipboard'
+
 const props = withDefaults(defineProps<{ code: string; language?: 'python' | 'sql' | 'json'; title?: string }>(), { language: 'python' })
 const SQL_KEYWORDS = /^(?:SELECT|FROM|WHERE|AS|WITH|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|HAVING|LIMIT|CASE|WHEN|THEN|ELSE|END|DISTINCT|UNION|ALL|INSERT|INTO|CREATE|TABLE|NULL|TRUE|FALSE|AND|OR|NOT|IN|IS|OVER|PARTITION|ASC|DESC|CAST|SUM|COUNT|AVG|MIN|MAX)$/i
 const copied = ref(false)
@@ -36,8 +38,12 @@ const rows = computed(() => {
 })
 
 async function copy() {
-  try { await navigator.clipboard.writeText(props.code); copied.value = true; copyError.value = false }
-  catch { copyError.value = true }
+  if (await writeClipboardText(props.code)) {
+    copied.value = true
+    copyError.value = false
+  } else {
+    copyError.value = true
+  }
 }
 </script>
 

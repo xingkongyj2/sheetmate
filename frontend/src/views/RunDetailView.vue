@@ -51,6 +51,7 @@ import StatusPill from '@/components/common/StatusPill.vue'
 import TableViewer from '@/components/common/TableViewer.vue'
 import StepDetail from '@/components/recipe/StepDetail.vue'
 import { duration } from '@/composables/chatModel'
+import { writeClipboardText } from '@/composables/clipboard'
 import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD, runDeliveryFiles } from '@/composables/deliveryFiles'
 import { isArchiveFile } from '@/composables/filePresentation'
 import { recipeToolLabel } from '@/composables/recipeTools'
@@ -876,17 +877,19 @@ function stepLiveDuration(step: LiveStepItem): string {
   return ''
 }
 
-async function copyText(text: string, key: string) {
-  try {
-    await navigator.clipboard.writeText(text)
+async function copyText(text: string, key: string, successMessage?: string): Promise<boolean> {
+  const ok = await writeClipboardText(text)
+  if (ok) {
     copied.value = key
+    if (successMessage) toast.success(successMessage)
     setTimeout(() => { if (copied.value === key) copied.value = '' }, 1800)
-  } catch {
-    toast.error('复制失败')
+    return true
   }
+  toast.error('复制失败')
+  return false
 }
 
-function copyDiagnostics() {
+async function copyDiagnostics() {
   const payload = {
     run_id: run.value?.run_id ?? props.runId,
     recipe_name: pageTitle.value,
@@ -909,8 +912,7 @@ function copyDiagnostics() {
     })),
     timeline: allTimeline.value,
   }
-  void copyText(JSON.stringify(payload, null, 2), 'diag')
-  toast.success('已复制完整诊断信息')
+  await copyText(JSON.stringify(payload, null, 2), 'diag', '已复制完整诊断信息')
 }
 
 async function rerunStep(step: StepReport, params: Record<string, unknown>) {
@@ -981,7 +983,7 @@ async function loadTablePage(offset: number, limit: number) {
                 type="button"
                 class="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11.5px] text-faint transition hover:bg-paper hover:text-ink"
                 title="复制运行 ID"
-                @click="copyText(run.run_id, 'id')"
+                @click="copyText(run.run_id, 'id', '已复制运行 ID')"
               >
                 <span>{{ run.run_id }}</span>
                 <Check v-if="copied === 'id'" class="size-3 text-success" />
@@ -1161,7 +1163,7 @@ async function loadTablePage(offset: number, limit: number) {
       </div>
 
       <!-- 1. 处理节点 -->
-      <section v-if="tab === 'steps'" class="mt-6 space-y-8">
+      <section v-if="tab === 'steps'" class="mt-6 flex flex-col gap-8">
         <ol v-if="displaySteps.length" class="step-card">
           <li v-for="step in displaySteps" :key="step.step_id" class="step-item">
             <component
@@ -1338,7 +1340,37 @@ async function loadTablePage(offset: number, limit: number) {
       </section>
 
       <!-- 3. 文件与校验 -->
-      <section v-else class="mt-6 space-y-8">
+      <section v-else class="mt-6 flex flex-col gap-8">
+        <!-- 输入文件 -->
+        <div v-if="inputInfos.length">
+          <h2 class="sec-title">输入文件<small>{{ inputInfos.length }}</small></h2>
+          <ul class="card-list">
+            <li v-for="(item, idx) in inputInfos" :key="`${item.alias}-${idx}`" class="space-y-1">
+              <div class="flex items-center gap-3">
+                <Sheet class="size-4.5 shrink-0 text-mute" />
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button v-if="item.fileId" type="button" class="truncate text-sm font-medium text-ink underline-offset-4 hover:underline" @click="openFilePreview(item.fileId)">{{ item.filename }}</button>
+                    <span v-else class="truncate text-sm font-medium text-ink">{{ item.filename }}</span>
+                    <span v-if="item.sheet" class="tag">{{ item.sheet }}</span>
+                  </div>
+                  <div v-if="item.rows !== undefined || Object.keys(item.renames).length" class="mt-0.5 text-xs tabular-nums text-faint">
+                    <span v-if="item.rows !== undefined">{{ item.rows.toLocaleString() }} 行<template v-if="item.cols"> · {{ item.cols }} 列</template></span>
+                    <span v-if="Object.keys(item.renames).length" class="ml-2">
+                      映射：{{ Object.entries(item.renames).map(([k, v]) => `${k} → ${v}`).join('、') }}
+                    </span>
+                  </div>
+                </div>
+                <span v-if="item.fileId" class="flex shrink-0 items-center gap-0.5">
+                  <button type="button" class="icon-btn size-7" title="查看" @click="openFilePreview(item.fileId)"><Eye class="size-3.5" /></button>
+                  <a :href="fileApi.downloadUrl(item.fileId)" class="icon-btn size-7" title="下载"><Download class="size-3.5" /></a>
+                </span>
+              </div>
+              <p v-for="(w, wi) in item.warnings" :key="wi" class="pl-7 text-xs text-[#8a5a00]">{{ w }}</p>
+            </li>
+          </ul>
+        </div>
+
         <!-- 输出文件 -->
         <div>
           <div class="mb-2.5 flex items-center justify-between gap-2">
@@ -1372,36 +1404,6 @@ async function loadTablePage(offset: number, limit: number) {
           <p v-else class="card-soft py-10 text-center text-sm text-faint">
             {{ isRunning ? '运行完成后生成' : '无输出文件' }}
           </p>
-        </div>
-
-        <!-- 输入文件 -->
-        <div v-if="inputInfos.length">
-          <h2 class="sec-title">输入文件<small>{{ inputInfos.length }}</small></h2>
-          <ul class="card-list">
-            <li v-for="(item, idx) in inputInfos" :key="`${item.alias}-${idx}`" class="space-y-1">
-              <div class="flex items-center gap-3">
-                <Sheet class="size-4.5 shrink-0 text-mute" />
-                <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <button v-if="item.fileId" type="button" class="truncate text-sm font-medium text-ink underline-offset-4 hover:underline" @click="openFilePreview(item.fileId)">{{ item.filename }}</button>
-                    <span v-else class="truncate text-sm font-medium text-ink">{{ item.filename }}</span>
-                    <span v-if="item.sheet" class="tag">{{ item.sheet }}</span>
-                  </div>
-                  <div v-if="item.rows !== undefined || Object.keys(item.renames).length" class="mt-0.5 text-xs tabular-nums text-faint">
-                    <span v-if="item.rows !== undefined">{{ item.rows.toLocaleString() }} 行<template v-if="item.cols"> · {{ item.cols }} 列</template></span>
-                    <span v-if="Object.keys(item.renames).length" class="ml-2">
-                      映射：{{ Object.entries(item.renames).map(([k, v]) => `${k} → ${v}`).join('、') }}
-                    </span>
-                  </div>
-                </div>
-                <span v-if="item.fileId" class="flex shrink-0 items-center gap-0.5">
-                  <button type="button" class="icon-btn size-7" title="查看" @click="openFilePreview(item.fileId)"><Eye class="size-3.5" /></button>
-                  <a :href="fileApi.downloadUrl(item.fileId)" class="icon-btn size-7" title="下载"><Download class="size-3.5" /></a>
-                </span>
-              </div>
-              <p v-for="(w, wi) in item.warnings" :key="wi" class="pl-7 text-xs text-[#8a5a00]">{{ w }}</p>
-            </li>
-          </ul>
         </div>
 
         <!-- 校验规则 -->
@@ -1563,7 +1565,6 @@ async function loadTablePage(offset: number, limit: number) {
 }
 
 .card-list {
-  margin: 0;
   border: 1px solid var(--color-line);
   border-radius: 16px;
   background: #fff;
@@ -1579,7 +1580,6 @@ async function loadTablePage(offset: number, limit: number) {
 
 /* 节点列表：与运行记录 / 版本历史保持同一套 6px 内边距 + 悬停去分割线质感 */
 .step-card {
-  margin: 0;
   border: 1px solid var(--color-line);
   border-radius: 16px;
   background: #fff;

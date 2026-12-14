@@ -6,7 +6,7 @@
  * 客户页发起的执行，临时上传的输入和每次的结果都只记在各次执行里，不进文件页。
  * 正常情况下纯本地执行；出错时自动调用 AI 修复并在通过后保存为新版本。
  */
-import { Check, ChevronDown, ChevronRight, CircleX, Download, Eye, Files, FileSpreadsheet, Sheet, LoaderCircle, Play, RotateCcw, Square, SquareArrowOutUpRight, TriangleAlert, Upload, X } from '@lucide/vue'
+import { Check, ChevronDown, CircleX, Download, Eye, Files, FileSpreadsheet, Sheet, LoaderCircle, Play, RotateCcw, Square, SquareArrowOutUpRight, TriangleAlert, Upload, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 
 import { conversationApi, customerApi, fileApi, recipeApi, runApi } from '@/api'
@@ -21,8 +21,6 @@ import { inferOutputFolderName, OUTPUT_FOLDER_THRESHOLD } from '@/composables/de
 import { inputKey, missingColumns, pickSheet, sampleFile, type RunInput } from '@/composables/runInputs'
 import { useFilePreview } from '@/composables/useFilePreview'
 import { useToast } from '@/composables/useToast'
-
-import RunDetailDialog from './RunDetailDialog.vue'
 
 
 export interface PickedRunItem {
@@ -71,7 +69,6 @@ const items = ref<RunItem[]>([])
 const running = ref(false)
 const stopping = ref(false)
 const stoppingSingle = ref(false)
-const detailRunId = ref<string | null>(null)
 const activeIndex = ref(0)           // 正在跑（或最后跑过）的那一次：流程图默认跟着它
 const viewing = ref<number | null>(null)   // 手动点开查看的某一次；下一次开始执行时回到自动跟随
 const openFilePreview = useFilePreview()
@@ -547,27 +544,16 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
             <div class="text-[15px] font-semibold leading-snug text-ink">{{ singleBanner.title }}</div>
             <p v-if="singleBanner.desc" class="mt-0.5 text-xs leading-5 text-mute">{{ singleBanner.desc }}</p>
           </div>
-          <div class="flex shrink-0 items-center gap-1.5">
-            <RouterLink
-              v-if="progress.runId"
-              :to="{ name: 'run-detail', params: { runId: progress.runId } }"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="btn-line h-8 shrink-0 gap-1.5 px-3 py-0 text-xs"
-              title="在新标签页查看完整执行详情、实时日志与阶段耗时"
-            >
-              查看详情<SquareArrowOutUpRight class="size-3.5 text-mute" />
-            </RouterLink>
-            <button
-              v-if="!elevated && progress.runId && !running"
-              type="button"
-              class="btn-text shrink-0 gap-0.5 px-2 py-1.5 text-xs font-medium"
-              aria-haspopup="dialog"
-              @click="detailRunId = progress.runId!"
-            >
-              节点详情<ChevronRight class="size-3.5 text-faint" />
-            </button>
-          </div>
+          <RouterLink
+            v-if="progress.runId"
+            :to="{ name: 'run-detail', params: { runId: progress.runId } }"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn-line h-8 shrink-0 gap-1.5 px-3 py-0 text-xs"
+            title="在新标签页查看完整执行详情、实时日志与阶段耗时"
+          >
+            查看详情<SquareArrowOutUpRight class="size-3.5 text-mute" />
+          </RouterLink>
         </div>
 
         <!-- 快捷结果文件：>3 个汇聚为可打开文件夹，<=3 个直接展示 -->
@@ -678,7 +664,6 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
                 class="btn-text h-7 shrink-0 gap-1 px-2 py-0 text-xs"
                 title="在新标签页查看执行详情"
               >详情<SquareArrowOutUpRight class="size-3 text-faint" /></RouterLink>
-              <button v-if="!elevated && item.progress.runId && (item.state === 'done' || item.state === 'failed')" type="button" class="btn-text h-7 shrink-0 px-2 py-0 text-xs" aria-haspopup="dialog" @click="detailRunId = item.progress.runId!">节点</button>
             </div>
             <p v-if="item.state === 'failed' && (item.progress.escalation || item.progress.failed)" class="mt-1.5 line-clamp-3 whitespace-pre-wrap pl-8 text-xs leading-relaxed text-error">{{ item.progress.escalation || item.progress.failed }}</p>
           </li>
@@ -841,7 +826,6 @@ const stepStatusText = (status: StepState['status']) => STEP_STATUS_TEXT[status]
         </li>
       </ul>
     </BaseModal>
-    <RunDetailDialog v-if="detailRunId" :run-id="detailRunId" @close="detailRunId = null" @changed="emit('done')" />
   </BaseModal>
 </template>
 

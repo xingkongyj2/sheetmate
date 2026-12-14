@@ -7,6 +7,7 @@ import { errorText } from '@/api/http'
 import type { ScriptFile, ScriptReference } from '@/api/types'
 import MascotLoader from '@/components/brand/MascotLoader.vue'
 import { scriptTitle } from '@/composables/scriptPresentation'
+import { writeClipboardText } from '@/composables/clipboard'
 import { useToast } from '@/composables/useToast'
 
 import BaseModal from './BaseModal.vue'
@@ -38,8 +39,11 @@ async function load() {
 
 async function copy() {
   if (!file.value) return
-  try { await navigator.clipboard.writeText(file.value.code); copied.value = true }
-  catch { toast.error('复制失败，请选中脚本内容复制。') }
+  if (await writeClipboardText(file.value.code)) {
+    copied.value = true
+  } else {
+    toast.error('复制失败，请选中脚本内容复制。')
+  }
 }
 
 function download() {
