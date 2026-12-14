@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import re
@@ -838,13 +839,76 @@ def exclude_run_scoped(db: Session, records: list[FileRecord]) -> list[FileRecor
             if not (record.run_id in scoped or (record.profile or {}).get("run_input"))]
 
 
+def _declared_recipe_outputs(body: dict[str, Any]) -> tuple[set[str], list[tuple[str, set[str]]]]:
+    """从流程定义中提取声明的固定输出文件名与动态输出规则，用于归属来源会话已交付的结果文件。"""
+    fixed_names: set[str] = set()
+    dynamic_rules: list[tuple[str, set[str]]] = []
+    removed_refs = set((body.get("metadata") or {}).get("removed_output_refs") or [])
+    for step in body.get("steps") or []:
+        if not isinstance(step, dict) or step.get("enabled") is False:
+            continue
+        params = step.get("params") if isinstance(step.get("params"), dict) else {}
+        for item in params.get("output_files") or []:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                ref = str(item.get("ref") or "")
+                if name and ref not in removed_refs:
+                    fixed_names.add(name)
+            elif isinstance(item, str) and item.strip():
+                fixed_names.add(item.strip())
+        for rule in params.get("output_file_rules") or []:
+            if not isinstance(rule, dict):
+                continue
+            mode = str(rule.get("mode") or "fixed").strip().lower()
+            if mode == "fixed":
+                name = str(rule.get("name") or "").strip()
+                ref = str(rule.get("ref") or "")
+                if name and ref not in removed_refs:
+                    fixed_names.add(name)
+            else:
+                pattern = str(rule.get("pattern") or "*").strip() or "*"
+                exts = {
+                    ("." + str(ext).strip().lower().lstrip("."))
+                    for ext in (rule.get("extensions") or [])
+                    if isinstance(ext, str) and ext.strip()
+                }
+                dynamic_rules.append((pattern, exts))
+        export = params.get("workbook_export")
+        if isinstance(export, dict) and isinstance(export.get("filename"), str) and export["filename"].strip():
+            fixed_names.add(export["filename"].strip())
+    output_spec = body.get("output_spec") or []
+    recipe_name = str(body.get("name") or "").strip()
+    if output_spec and recipe_name:
+        safe = re.sub(r"[^\w\u4e00-\u9fff.\-()（） ]+", "_", Path(f"{recipe_name}_结果.xlsx").name).strip(" .")[-120:]
+        if safe:
+            fixed_names.add(safe)
+    return fixed_names, dynamic_rules
+
+
+def _matches_dynamic_output(filename: str, pattern: str, extensions: set[str]) -> bool:
+    if extensions and Path(filename).suffix.lower() not in extensions:
+        return False
+    return fnmatch.fnmatch(filename.lower(), pattern.lower())
+
+
+def _is_delivered_output_record(record: FileRecord) -> bool:
+    if record.kind != "output":
+        return False
+    profile = record.profile or {}
+    if profile.get("intermediate"):
+        return False
+    return profile.get("delivery_status") not in {"intermediate", "candidate", "superseded"}
+
+
 def _recipe_file_ids(db: Session, customer_id: str, recipe_id: str) -> set[str]:
     ids: set[str] = set()
     exact_inputs: set[str] = set(db.scalars(select(FileRecipe.file_id).where(
         FileRecipe.customer_id == customer_id, FileRecipe.recipe_id == recipe_id)))
     resolved_aliases: set[str] = set()
-    records = list(db.scalars(select(RecipeRecord).where(RecipeRecord.recipe_id == recipe_id,
-                                                        RecipeRecord.customer_id == customer_id)))
+    records = list(db.scalars(select(RecipeRecord).where(
+        RecipeRecord.recipe_id == recipe_id,
+        RecipeRecord.customer_id == customer_id,
+    ).order_by(RecipeRecord.version.desc())))
     for record in records:
         bindings = (record.body or {}).get("learned_from", {}).get("input_bindings", {})
         for alias, value in bindings.items() if isinstance(bindings, dict) else []:
@@ -892,6 +956,34 @@ def _recipe_file_ids(db: Session, customer_id: str, recipe_id: str) -> set[str]:
                 exact_names.add(item["source_file"])
     if runs:
         ids.update(db.scalars(select(FileRecord.id).where(FileRecord.run_id.in_([run.id for run in runs]))))
+    # 聊天里先生成交付结果文件、后续再「保存成流程」时，原生成 Run 的 recipe_id 为空；
+    # 按最新版流程声明的输出名/规则，补齐来源会话里已交付的同名结果文件，避免流程卡片/详情误显示「还没有生成文件」。
+    if records:
+        latest = records[0]
+        origin = latest.conversation_id or (latest.body or {}).get("learned_from", {}).get("conversation_id")
+        fixed_names, dynamic_rules = _declared_recipe_outputs(latest.body or {})
+        if origin and (fixed_names or dynamic_rules):
+            linked_conv = select(FileConversation.file_id).where(FileConversation.conversation_id == origin)
+            out_candidates = list(db.scalars(select(FileRecord).where(
+                customer_file_condition(customer_id),
+                FileRecord.kind == "output",
+                current_file_condition(),
+                or_(FileRecord.conversation_id == origin, FileRecord.id.in_(linked_conv)),
+            ).order_by(FileRecord.created_at.desc(), FileRecord.id.desc())))
+            out_candidates = exclude_run_scoped(
+                db, [c for c in out_candidates if _record_available(c) and _is_delivered_output_record(c)]
+            )
+            for name in fixed_names:
+                match = next((
+                    c for c in out_candidates
+                    if c.filename == name or (c.profile or {}).get("original_filename") == name
+                ), None)
+                if match is not None:
+                    ids.add(match.id)
+            for pattern, exts in dynamic_rules:
+                for candidate in out_candidates:
+                    if _matches_dynamic_output(candidate.filename, pattern, exts):
+                        ids.add(candidate.id)
     return ids
 
 
@@ -902,8 +994,8 @@ def recipe_files(db: Session, customer_id: str, recipe_id: str, *, primary_recip
     own = {link.file_id: link for link in links if link.recipe_id == recipe_id}
     ids = _recipe_file_ids(db, customer_id, recipe_id) | {file_id for file_id, link in own.items() if not link.excluded}
     if recipe_id == primary_recipe_id:
-        attributed = {link.file_id for link in links}
         recipe_ids = set(db.scalars(select(RecipeRecord.recipe_id).where(RecipeRecord.customer_id == customer_id)))
+        attributed = {link.file_id for link in links if link.recipe_id in recipe_ids}
         for other in recipe_ids:
             attributed.update(_recipe_file_ids(db, customer_id, other))
         ids.update(record.id for record in available if record.id not in attributed)

@@ -295,3 +295,97 @@ def test_deleting_customer_cleans_customer_records_and_only_unreferenced_files(c
     assert not run_workspace.exists()
     assert not conversation_workspace.exists()
     assert not trace.path.exists()
+
+
+def test_recipe_outputs_link_from_origin_conversation_and_delete_cleans_file_recipes(client, tmp_path):
+    """回归：删除流程同步清理 FileRecipe；会话里先生成交付结果再「保存成流程」时，流程页应展示该结果文件。"""
+    from sheetmate.db.models import FileRecipe, FileRecord, RecipeRecord, Run, User
+    from sheetmate.db.session import session_scope
+    from sheetmate.services.workflows import service as recipe_service
+
+    customer_id = _new_customer(client, f"输出归属客户-{uuid4().hex[:8]}")
+    conv_id = _new_conversation(client, customer_id)
+
+    output_path = tmp_path / "XXX的账单_总表.xlsx"
+    output_path.write_bytes(b"delivered-xlsx")
+    replay_path = tmp_path / "replay_output.xlsx"
+    replay_path.write_bytes(b"replay-xlsx")
+
+    old_recipe_id = f"rcp_old_{uuid4().hex[:6]}"
+    new_recipe_id = f"rcp_new_{uuid4().hex[:6]}"
+
+    with session_scope() as db:
+        admin = db.scalar(select(User).limit(1))
+        assert admin is not None
+        # 1. 对话中先通过脚本 Run（recipe_id=None）生成正式交付文件
+        script_run = Run(kind="script", customer_id=customer_id, conversation_id=conv_id, user_id=admin.id,
+                         recipe_id=None, status="success", request_text="填满总表")
+        db.add(script_run)
+        db.flush()
+        delivered = FileRecord(
+            filename="XXX的账单_总表.xlsx", stored_path=str(output_path), size=output_path.stat().st_size,
+            customer_id=customer_id, conversation_id=conv_id, run_id=script_run.id, kind="output",
+            profile={"delivery_status": "final", "original_filename": "XXX的账单_总表.xlsx"},
+            created_by=admin.id,
+        )
+        db.add(delivered)
+        db.flush()
+        script_run.output_file_id = delivered.id
+
+        # 2. 旧流程引用过该文件，随后删除旧流程
+        db.add(RecipeRecord(
+            recipe_id=old_recipe_id, version=1, name="旧流程", scope="customer",
+            customer_id=customer_id, conversation_id=conv_id,
+            body={"id": old_recipe_id, "name": "旧流程", "steps": []},
+        ))
+        db.add(FileRecipe(file_id=delivered.id, recipe_id=old_recipe_id, customer_id=customer_id, excluded=False))
+        db.flush()
+        recipe_service.delete_recipe(db, old_recipe_id, user=admin)
+        assert db.get(FileRecipe, (delivered.id, old_recipe_id)) is None
+
+        # 3. 即使残留一条指向不存在流程的孤儿 FileRecipe，也不能挡住新流程归属
+        db.add(FileRecipe(file_id=delivered.id, recipe_id="rcp_ghost_deleted", customer_id=customer_id, excluded=False))
+
+        # 4. 在原对话保存新流程，声明输出文件 XXX的账单_总表.xlsx
+        db.add(RecipeRecord(
+            recipe_id=new_recipe_id, version=1, name="运费账单总表填充", scope="customer",
+            customer_id=customer_id, conversation_id=conv_id,
+            body={
+                "id": new_recipe_id,
+                "name": "运费账单总表填充",
+                "inputs": [],
+                "steps": [{
+                    "id": 1,
+                    "name": "填充账单总表",
+                    "kind": "python",
+                    "formula": "python_script",
+                    "output": "step_out",
+                    "params": {
+                        "output_files": [{"ref": "step_out/XXX的账单_总表.xlsx", "name": "XXX的账单_总表.xlsx"}],
+                    },
+                }],
+                "learned_from": {"conversation_id": conv_id},
+            },
+        ))
+
+        # 5. 重跑（kind=replay）产出的文件不应混入流程卡片的 output_files
+        replay_run = Run(kind="replay", customer_id=customer_id, user_id=admin.id,
+                         recipe_id=new_recipe_id, status="success", request_text="重跑")
+        db.add(replay_run)
+        db.flush()
+        replay_file = FileRecord(
+            filename="XXX的账单_总表.xlsx", stored_path=str(replay_path), size=replay_path.stat().st_size,
+            customer_id=customer_id, run_id=replay_run.id, kind="output",
+            profile={"delivery_status": "final"}, created_by=admin.id,
+        )
+        db.add(replay_file)
+        db.flush()
+        replay_run.output_file_id = replay_file.id
+        delivered_id = delivered.id
+        replay_id = replay_file.id
+
+    detail = client.get(f"/api/customers/{customer_id}").json()["customer"]
+    recipe_item = next(r for r in detail["recipes"] if r["recipe_id"] == new_recipe_id)
+    out_ids = [f["file_id"] for f in recipe_item["output_files"]]
+    assert delivered_id in out_ids
+    assert replay_id not in out_ids

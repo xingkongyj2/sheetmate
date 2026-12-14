@@ -293,7 +293,7 @@ def versions(db: Session, recipe_id: str, *, user: User | None = None) -> list[d
 
 def delete_recipe(db: Session, recipe_id: str, *, user: User) -> dict[str, Any]:
     """删除可复用流程全部版本；保留结果文件和可审计的历史运行。"""
-    from sheetmate.db.models import Memory, RecipeFieldMapping
+    from sheetmate.db.models import FileRecipe, Memory, RecipeFieldMapping
 
     record = get_record(db, recipe_id)
     if record.customer_id:
@@ -309,7 +309,7 @@ def delete_recipe(db: Session, recipe_id: str, *, user: User) -> dict[str, Any]:
     db.execute(delete(RecipeRecord).where(RecipeRecord.recipe_id == recipe_id))
     # Context belongs to this workflow identity. Moving it to the replacement
     # primary workflow would silently apply obsolete rules to another task.
-    for model in (Memory, RecipeFieldMapping, RecipeProfile):
+    for model in (FileRecipe, Memory, RecipeFieldMapping, RecipeProfile):
         db.execute(delete(model).where(model.recipe_id == recipe_id))
     if record.customer_id:
         customer = db.get(Customer, record.customer_id)
