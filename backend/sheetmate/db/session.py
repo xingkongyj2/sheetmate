@@ -13,6 +13,8 @@ from typing import Any
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.url import make_url
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -94,10 +96,64 @@ def insert_ignore(db: Session, model: Any, values: dict[str, Any], *, index_elem
     return db.execute(pg_insert(model).values(**values).on_conflict_do_nothing(index_elements=index_elements))
 
 
+def _is_mysql_unknown_database(exc: OperationalError) -> bool:
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ()) if orig is not None else ()
+    if args and args[0] == 1049:
+        return True
+    return "unknown database" in str(exc).lower()
+
+
+def ensure_database_exists(database_url: str, *, auto_create: bool = True, target_engine: Engine | None = None) -> bool:
+    """MySQL 目标库不存在时自动建库（utf8mb4）；返回本次是否新建了数据库。
+
+    若库已存在则直接返回 False（不要求当前账号具备建库权限，兼容公司 DBA 预建库场景）。
+    """
+    if not database_url.startswith("mysql+"):
+        return False
+    url = make_url(database_url)
+    db_name = (url.database or "").strip()
+    if not db_name:
+        return False
+    eng = target_engine or engine
+    try:
+        with eng.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return False
+    except OperationalError as exc:
+        if not _is_mysql_unknown_database(exc):
+            raise
+        if not auto_create:
+            raise RuntimeError(
+                f"MySQL 数据库「{db_name}」不存在且已关闭自动建库（DB_AUTO_CREATE=0），"
+                f"请先创建数据库：CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+            ) from exc
+
+    eng.dispose()
+    server_url = url.set(database="")
+    temp_engine = create_engine(server_url, connect_args={"charset": "utf8mb4"}, poolclass=NullPool)
+    safe_db = db_name.replace("`", "``")
+    try:
+        with temp_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql(
+                f"CREATE DATABASE IF NOT EXISTS `{safe_db}` "
+                "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+            )
+    except Exception as create_exc:
+        raise RuntimeError(
+            f"MySQL 数据库「{db_name}」不存在，且当前账号自动建库失败（可能无 CREATE 权限）：{create_exc}。"
+            f"请联系管理员/DBA 先执行：CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+        ) from create_exc
+    finally:
+        temp_engine.dispose()
+    return True
+
+
 def init_db() -> None:
-    """建表（幂等），并给已有的表补上新版本新增的列（升级时不用手动迁移）。"""
+    """自动建库（如配置了 MySQL 且库尚不存在）、建表（幂等），并给已有的表补上新版本新增的列。"""
     from sheetmate.db import models  # noqa: F401  确保模型已注册
 
+    ensure_database_exists(settings.effective_database_url, auto_create=settings.db_auto_create)
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
         _add_missing_columns(conn)

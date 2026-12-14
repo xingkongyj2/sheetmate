@@ -109,6 +109,7 @@ class Settings:
     db_pool_recycle: int = 1800
     db_pool_timeout: int = 30
     db_echo: bool = False
+    db_auto_create: bool = True
 
     # ---- 对象存储配置（local=本地磁盘，s3/oss=S3 兼容对象存储）----
     storage_backend: str = "local"
@@ -211,7 +212,7 @@ def _resolve_database_url() -> str:
     port = _env("MYSQL_PORT", "3306") or "3306"
     user = quote_plus(_env("MYSQL_USER", "root"))
     password = quote_plus(_env("MYSQL_PASSWORD", ""))
-    database = _env("MYSQL_DATABASE", "sheetmate") or "sheetmate"
+    database = _env("MYSQL_DATABASE", "sf_mysql_database") or "sf_mysql_database"
     charset = _env("MYSQL_CHARSET", "utf8mb4") or "utf8mb4"
     auth = f"{user}:{password}@" if password else f"{user}@"
     return f"mysql+pymysql://{auth}{host}:{port}/{database}?charset={charset}"
@@ -247,6 +248,7 @@ def _load_settings() -> Settings:
         db_pool_recycle=_env_int("DB_POOL_RECYCLE", 1800),
         db_pool_timeout=_env_int("DB_POOL_TIMEOUT", 30),
         db_echo=_env_bool("DB_ECHO", False),
+        db_auto_create=_env_bool("DB_AUTO_CREATE", True),
         storage_backend=storage_backend,
         oss_endpoint=_env("OSS_ENDPOINT", ""),
         oss_region=_env("OSS_REGION", "cn-east-1") or "cn-east-1",
